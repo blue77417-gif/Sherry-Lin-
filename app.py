@@ -603,3 +603,166 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
+    # ================= Stage 1 分批掃描器（接在 app.py 最下方） =================
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
+S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def s1_fm_get(code_s: str, dataset: str, start: str) -> pd.DataFrame:
+    try:
+        params = {"dataset": dataset, "data_id": code_s, "start_date": start}
+        if S1_TOKEN:
+            params["token"] = S1_TOKEN
+        r = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=12)
+        if not r.ok:
+            return pd.DataFrame()
+        payload = r.json()
+        rows = payload.get("data") if isinstance(payload, dict) else []
+        return pd.DataFrame(rows) if rows else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def s1_load_pool(include_etf: bool = False) -> tuple[dict[str, dict], str]:
+    params = {"dataset": "TaiwanStockInfo"}
+    if S1_TOKEN:
+        params["token"] = S1_TOKEN
+    status = "OK"
+    rows = []
+    try:
+        r = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=25)
+        if not r.ok:
+            status = f"HTTP {r.status_code}"
+        else:
+            payload = r.json()
+            if isinstance(payload, dict):
+                rows = payload.get("data") or []
+                if not rows:
+                    status = f"空清單 ({payload.get('msg', 'no data')})"
+            else:
+                status = "非預期回傳格式"
+    except Exception as e:
+        status = f"例外: {e}"
+
+    pool = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("stock_id", "")).strip().upper()
+        name_s = str(item.get("stock_name", "")).strip()
+        raw_t = str(item.get("type", "")).strip().upper()
+        if raw_t in ("TWSE", "上市"):
+            mkt, sfx, mkt_zh = "TWSE", ".TW", "上市"
+        elif raw_t in ("TPEX", "上櫃"):
+            mkt, sfx, mkt_zh = "TPEX", ".TWO", "上櫃"
+        else:
+            continue
+        if not sid or not name_s:
+            continue
+        is_4d = sid.isdigit() and len(sid) == 4 and not sid.startswith("00")
+        is_etf = include_etf and sid.startswith("00")
+        if is_4d or is_etf:
+            pool[sid] = {"name": name_s, "market": mkt, "market_zh": mkt_zh, "suffix": sfx}
+
+    if not pool:
+        for sid, name_s in CN.items():
+            pool[sid] = {"name": name_s, "market": "TWSE", "market_zh": "上市", "suffix": ".TW"}
+        return pool, f"退回備援清單 ({status})"
+    return pool, f"完整清單 ({len(pool)} 檔)"
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def s1_load_close(code_s: str, start_dt_s: str, pref_sfx: str = ""):
+    order = [pref_sfx] if pref_sfx in (".TW", ".TWO") else []
+    for s in (".TW", ".TWO"):
+        if s not in order:
+            order.append(s)
+    for sfx in order:
+        try:
+            df_h = yf.Ticker(code_s + sfx).history(start=start_dt_s, auto_adjust=True)
+            if isinstance(df_h, pd.DataFrame) and not df_h.empty and "Close" in df_h:
+                s = df_h["Close"].dropna()
+                s.index = to_naive(s.index)
+                s = s[~s.index.duplicated(keep="last")].sort_index()
+                if len(s) >= 2:
+                    return s, sfx
+        except Exception:
+            pass
+    px = s1_fm_get(code_s, "TaiwanStockPrice", start_dt_s)
+    if not px.empty and {"date", "close"} <= set(px.columns):
+        try:
+            s = pd.Series(
+                pd.to_numeric(px["close"], errors="coerce").values,
+                index=to_naive(px["date"]),
+            ).dropna()
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            if len(s) >= 2:
+                return s, "FinMind"
+        except Exception:
+            pass
+    return pd.Series(dtype=float), ""
+
+
+def _s1_safe_last_volume(ticker_obj, vols: pd.Series):
+    last_v = vols.iloc[-1]
+    try:
+        fv = ticker_obj.fast_info.get("last_volume")
+        if fv and fv > 0:
+            return fv
+    except Exception:
+        pass
+    return last_v
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def s1_rt_flow(code_s: str, pref_sfx: str = ""):
+    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
+        try:
+            df_i = yf.Ticker(code_s + sfx).history(period="1d", interval="5m").dropna()
+            if len(df_i) < 10:
+                continue
+            tp = (df_i["High"] + df_i["Low"] + df_i["Close"]) / 3.0
+            inflow = tp >= tp.shift(1).bfill()
+            mf = tp * df_i["Volume"]
+            pos, neg = mf[inflow].sum(), mf[~inflow].sum()
+            tot = pos + neg if (pos + neg) != 0 else 1e-6
+            return float((pos - neg) / 1e6), float(pos / tot * 100.0)
+        except Exception:
+            pass
+    return None, None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def s1_rt_vol_ratio(code_s: str, pref_sfx: str = "", win: int = 20):
+    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
+        try:
+            t = yf.Ticker(code_s + sfx)
+            vols = t.history(period="3mo", interval="1d")["Volume"].dropna()
+            if len(vols) <= win + 1:
+                continue
+            ma_v = vols.iloc[-(win + 1):-1].mean()
+            last_v = _s1_safe_last_volume(t, vols)
+            if ma_v > 0:
+                return float(last_v / ma_v)
+        except Exception:
+            pass
+    return None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
+    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
+        try:
+            t = yf.Ticker(code_s + sfx)
+            info_d = t.info or {}
+            sh = info_d.get("sharesOutstanding") or info_d.get("floatShares")
+            if not sh or sh <= 0:
+                continue
+            vols = t.history(period="5d", interval="1d")["Volume"].dropna()
+            if vols.empty:
+                continue
+            vol_v = _s1_safe_last_volume
