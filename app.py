@@ -1108,7 +1108,12 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
         p_start = (pd.Timestamp.today() - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
         s_quick, _ = s1_load_close(p_code, p_start, p_sfx)
         if not s_quick.empty:
-            df_q = pd.DataFrame({
-                "收盤": s_quick,
-                "20MA": s_quick.rolling(20).mean(),
-                "65MA": s_
+            df_q = pd.DataFrame(
+                {
+                    "收盤": s_quick,
+                    "20MA": s_quick.rolling(20).mean(),
+                    "65MA": s_quick.rolling(65).mean(),
+                }
+            ).tail(120)
+            st.line_chart(df_q, height=240)
+    
