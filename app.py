@@ -1090,3 +1090,25 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
         mime="text/csv",
         key="s1m_dl_csv",
     )
+        # ================= Stage 1 內嵌快看圖（接在 st.dataframe(view_b, ...) 後面） =================
+    if not view_b.empty:
+        pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_b.iterrows()]
+        picked = st.selectbox("快速看圖（不跳回主圖）", pick_opts, key="s1m_quick_pick_v2")
+        p_code = picked.split(" ")[0]
+        p_row = view_b[view_b["代號"] == p_code].iloc[0]
+        p_sfx = p_row.get("來源", ".TW")
+        if p_sfx not in (".TW", ".TWO"):
+            p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
+
+        tv_mkt = "TPEX" if p_sfx == ".TWO" else "TWSE"
+        c_link1, c_link2 = st.columns(2)
+        c_link1.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={tv_mkt}%3A{p_code}")
+        c_link2.link_button("開 Yahoo 股市", f"https://tw.stock.yahoo.com/quote/{p_code}{p_sfx}")
+
+        p_start = (pd.Timestamp.today() - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
+        s_quick, _ = s1_load_close(p_code, p_start, p_sfx)
+        if not s_quick.empty:
+            df_q = pd.DataFrame({
+                "收盤": s_quick,
+                "20MA": s_quick.rolling(20).mean(),
+                "65MA": s_
