@@ -950,6 +950,8 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
 
 
 st.divider()
+if "_s1m_pending_start" in st.session_state:
+    st.session_state["s1m_start_idx"] = st.session_state.pop("_s1m_pending_start")
 st.session_state.setdefault("s1m_start_idx", 0)
 st.header("🌐 Stage 1 分批掃描器（每批 500 檔）")
 
@@ -960,7 +962,7 @@ if sc3.button("清快取重抓", key="s1m_clear_cache"):
     st.cache_data.clear()
     for k in ("s1m_merged_df", "s1m_stats", "s1m_done_batches"):
         st.session_state.pop(k, None)
-    st.session_state["s1m_start_idx"] = 0
+    st.session_state["_s1m_pending_start"] = 0
     st.rerun()
 
 s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
@@ -995,8 +997,9 @@ with st.expander("門檻設定", expanded=False):
 s_s1, s_s2 = st.columns(2)
 s1_batch_size = s_s1.selectbox("每批掃描檔數", [500, 300, 800, s1_total_pool], index=0, key="s1m_batch_size")
 s1_max_start = max(0, s1_total_pool - 1)
-if st.session_state["s1m_start_idx"] > s1_max_start:
-    st.session_state["s1m_start_idx"] = 0
+if int(st.session_state["s1m_start_idx"]) > s1_max_start:
+    st.session_state["_s1m_pending_start"] = 0
+    st.rerun()
 
 s1_start_idx = s_s2.number_input(
     "從第幾檔開始（0 為頭）",
@@ -1018,13 +1021,13 @@ s1_clear_merged = sb3.button("清空已合併結果", key="s1m_clear_merged")
 
 if s1_next_batch:
     nxt = int(s1_start_idx) + 500
-    st.session_state["s1m_start_idx"] = nxt if nxt < s1_total_pool else 0
+    st.session_state["_s1m_pending_start"] = nxt if nxt < s1_total_pool else 0
     st.rerun()
 
 if s1_clear_merged:
     for k in ("s1m_merged_df", "s1m_stats", "s1m_done_batches"):
         st.session_state.pop(k, None)
-    st.session_state["s1m_start_idx"] = 0
+    st.session_state["_s1m_pending_start"] = 0
     st.rerun()
 
 if s1_run_batch:
