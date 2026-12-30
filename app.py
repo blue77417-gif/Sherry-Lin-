@@ -603,11 +603,294 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 分批掃描器（全新整合版｜接在 app.py 最下方） =================
+# ================= Stage 1 分批掃描器（全新完整版｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
+
+
+def render_stock_suite(
+    target_code: str,
+    pref_suffix: str = "",
+    start_override: str = "",
+    pos_override: float | None = None,
+    ma_mode_val: str = "全部 8 條",
+    show_factors_val: bool = True,
+    show_zoom_val: bool = True,
+):
+    code_s = str(target_code).strip().upper().replace(".TW", "").replace(".TWO", "")
+    if not code_s:
+        return
+    hint_d = META_HINTS.get(code_s, {})
+    start_s = (start_override or "").strip() or hint_d.get("start", "2024-06-01")
+    fetch_s = (pd.to_datetime(start_s) - pd.DateOffset(months=36)).strftime("%Y-%m-%d")
+
+    plot_ma = (
+        MA_PERIODS if ma_mode_val == "全部 8 條" else ([65, 260] if ma_mode_val == "65 / 260" else [])
+    )
+
+    close_full_s, src_s = load_price(code_s, fetch_s)
+    if pref_suffix in (".TW", ".TWO") and src_s not in (".TW", ".TWO"):
+        src_s = pref_suffix
+
+    name_s, en_tag_s = resolve_stock_name(code_s, src_s)
+    header_s = f"{code_s} {name_s}" if name_s != code_s else code_s
+    badge_s = header_s
+
+    ma_full_s = {p: close_full_s.rolling(p, min_periods=1).mean() for p in MA_PERIODS}
+    close_s = close_full_s[close_full_s.index >= pd.to_datetime(start_s).normalize()]
+    if len(close_s) < 2:
+        close_s = close_full_s
+    ma_series_s = {p: ma_full_s[p].reindex(close_s.index).ffill() for p in MA_PERIODS}
+
+    now_p_s = float(close_s.iloc[-1])
+    ma_now_s = {p: float(ma_series_s[p].iloc[-1]) for p in MA_PERIODS}
+    above_cnt_s = sum(1 for p in MA_PERIODS if now_p_s >= ma_now_s[p])
+    as_of_s = close_s.index[-1].strftime("%m/%d")
+    p_chg_s = float(close_s.iloc[-1] / close_s.iloc[0] - 1)
+
+    yoy_txt_s, yoy_v_s = "營收年增 --", None
+    rev_s = fm_get(code_s, "TaiwanStockMonthRevenue", fetch_s)
+    if not rev_s.empty and {"revenue_year", "revenue_month", "revenue"} <= set(rev_s.columns):
+        rev_s = rev_s.copy()
+        for col in ("revenue_year", "revenue_month", "revenue"):
+            rev_s[col] = pd.to_numeric(rev_s[col], errors="coerce")
+        rev_s = rev_s.dropna().sort_values(["revenue_year", "revenue_month"])
+        if not rev_s.empty:
+            last_r = rev_s.iloc[-1]
+            yr, mo = int(last_r["revenue_year"]), int(last_r["revenue_month"])
+            prev_r = rev_s[(rev_s["revenue_year"] == yr - 1) & (rev_s["revenue_month"] == mo)]
+            if not prev_r.empty and float(prev_r.iloc[-1]["revenue"]) > 0:
+                yoy_v_s = float(last_r["revenue"]) / float(prev_r.iloc[-1]["revenue"]) - 1
+                yoy_txt_s = f"{mo}月營收 年增{yoy_v_s * 100:+.0f}%"
+
+    margin_txt_s, ocf_txt_s = "毛利率 --", "營業現金流 --"
+    eps_v_s, eps_g_s, eps_txt_s = None, None, "近四季 EPS --"
+    fin_s = fm_get(code_s, "TaiwanStockFinancialStatements", fetch_s)
+    if not fin_s.empty and {"date", "type", "value"} <= set(fin_s.columns):
+        tbl_s = fin_s.sort_values("date").pivot_table(index="date", columns="type", values="value", aggfunc="last")
+        if {"GrossProfit", "Revenue"} <= set(tbl_s.columns):
+            gm_s = (
+                pd.to_numeric(tbl_s["GrossProfit"], errors="coerce")
+                / pd.to_numeric(tbl_s["Revenue"], errors="coerce").replace(0, np.nan)
+                * 100
+            ).dropna().tail(3)
+            if len(gm_s) >= 2:
+                arrow_s = "▲" if gm_s.iloc[-1] >= gm_s.iloc[-2] else "▼"
+                margin_txt_s = "毛利率 " + "→".join(f"{x:.1f}" for x in gm_s.values) + f"% {arrow_s}"
+        if "EPS" in tbl_s.columns:
+            eps_t4_s = pd.to_numeric(tbl_s["EPS"], errors="coerce").dropna().rolling(4).sum().dropna()
+            if not eps_t4_s.empty:
+                eps_v_s = float(eps_t4_s.iloc[-1])
+                eps_txt_s = f"近四季 EPS {eps_v_s:.1f} 元"
+            if len(eps_t4_s) >= 5 and eps_t4_s.iloc[-5] > 0:
+                eps_g_s = float(eps_t4_s.iloc[-1] / eps_t4_s.iloc[-5] - 1)
+        for k in ("CashFlowsFromOperatingActivities", "OperatingCashFlow"):
+            if k in tbl_s.columns:
+                ocf_s = pd.to_numeric(tbl_s[k], errors="coerce").dropna()
+                if not ocf_s.empty:
+                    ocf_txt_s = f"前季營業現金 {float(ocf_s.iloc[-1]) / 1e8:+.1f} 億"
+                break
+
+    pe_v_s, pe_chg_s, pe_txt_s = None, None, "本益比 --"
+    per_s = fm_get(code_s, "TaiwanStockPER", fetch_s)
+    if not per_s.empty and {"date", "PER"} <= set(per_s.columns):
+        pe_series = pd.to_numeric(per_s.groupby(per_s["date"].astype(str).str[:7])["PER"].last(), errors="coerce").dropna()
+        pe_series = pe_series[pe_series > 0]
+        if not pe_series.empty:
+            pe_v_s = float(pe_series.iloc[-1])
+            pe_txt_s = f"本益比 {pe_v_s:.1f} 倍"
+        if len(pe_series) >= 7 and pe_series.iloc[-7] > 0:
+            pe_chg_s = float(pe_series.iloc[-1] / pe_series.iloc[-7] - 1)
+
+    stage_s, stage_label_s, stage_reason_s = classify_stage(
+        now_p_s, ma_now_s, above_cnt_s, yoy_v_s, eps_v_s, eps_g_s, pe_v_s, pe_chg_s, p_chg_s
+    )
+
+    bg_s = "#070b14"
+    fig_s = plt.figure(figsize=(17.0, 12.4), facecolor=bg_s)
+    fig_s.text(0.03, 0.946, header_s, color="#facc15", fontsize=31, fontweight="bold", fontproperties=fp)
+    fig_s.text(0.03, 0.916, f"{en_tag_s}  ｜  （線+財+數據）", color="#cbd5e1", fontsize=15.5, fontproperties=fp)
+
+    x_leg_s = 0.455
+    for p in MA_PERIODS:
+        fig_s.text(
+            x_leg_s, 0.952, f"{p}MA", color=MA_COLORS[p],
+            alpha=1.0 if p in plot_ma else 0.25, fontsize=12.2,
+            fontweight="bold" if p in (65, 260) else "normal", fontproperties=fp,
+        )
+        x_leg_s += 0.048
+    fig_s.text(0.965, 0.950, f"MA {above_cnt_s}/8 [{src_s}]", color="#94a3b8", fontsize=12.5, ha="right", fontproperties=fp)
+
+    ax_s = fig_s.add_axes([0.03, 0.415, 0.935, 0.490], facecolor=bg_s)
+    ax_s.set_xlim(0, 4)
+    ax_s.set_ylim(0, 1.05)
+    for sp in ["top", "right"]:
+        ax_s.spines[sp].set_visible(False)
+    for sp in ["left", "bottom"]:
+        ax_s.spines[sp].set_color("#334155")
+    ax_s.set_yticks([0])
+    ax_s.set_yticklabels(["0"], color="#94a3b8", fontsize=12)
+
+    stage_defs_s = [
+        ("① 初升段", "需求來了，\n供給不足，\n本益比先拉", "#14b8a6"),
+        ("② 主升段", "供給小量增加，\nEPS開始增長，\n本益比維持在高檔往上推", "#f43f5e"),
+        ("③ 末升段", "供給大量出爐，\nEPS跳升，\n本益比下滑", "#3b82f6"),
+        ("④ 空頭", "供需已經平衡，\n獲利持平或下滑，\n本益比繼續下滑", "#a855f7"),
+    ]
+    for i, (title, desc, col) in enumerate(stage_defs_s):
+        ax_s.axvspan(i, i + 1, color=col, alpha=0.22 if i + 1 == stage_s else 0.09)
+        if i:
+            ax_s.axvline(i, color="#1e293b", lw=1.2)
+        ax_s.text(i + 0.03, 0.99, title, color="white", fontsize=19.5, fontweight="bold", va="top", fontproperties=fp)
+        ax_s.text(i + 0.03, 0.87, desc, color="#e2e8f0", fontsize=13.5, va="top", linespacing=1.35, fontproperties=fp)
+
+    pos_val = float(pos_override if pos_override is not None else hint_d.get("pos_x", 2.60))
+    stage_left_s, stage_right_s = float(stage_s - 1), float(stage_s)
+    ratio_x_s = float(np.clip((pos_val - 0.95) / (3.20 - 0.95), 0.0, 1.0))
+    cur_x_s = stage_left_s + 0.14 + 0.56 * ratio_x_s
+
+    c_vals_s = close_s.values.astype(float)
+    sm_s = pd.Series(c_vals_s).ffill().bfill().rolling(5, min_periods=1, center=True).mean().values
+    lo_s, hi_s = np.quantile(sm_s, 0.01), np.quantile(sm_s, 0.99)
+    span_s = hi_s - lo_s if hi_s != lo_s else 1.0
+    x_c_s = np.linspace(max(0.03, stage_left_s - 0.85), cur_x_s, len(c_vals_s))
+    y_c_s = 0.25 + 0.42 * np.clip((sm_s - lo_s) / span_s, 0, 1)
+
+    for p in plot_ma:
+        y_m_s = 0.25 + 0.42 * np.clip((ma_series_s[p].values.astype(float) - lo_s) / span_s, 0, 1)
+        ax_s.plot(x_c_s, y_m_s, color=MA_COLORS[p], lw=(1.8 if p in (65, 260) else 1.15), alpha=0.88, zorder=3)
+    ax_s.plot(x_c_s, y_c_s, color="#facc15", lw=2.5, zorder=5)
+
+    eps_y_s, pe_y_s = 0.085, 0.160
+    if show_factors_val:
+        t_lin_s = np.linspace(0, 1, len(c_vals_s))
+        eps_curve_s = 0.075 + 0.045 * np.sin(t_lin_s * np.pi * 0.9) + 0.015 * t_lin_s
+        pe_curve_s = 0.155 + 0.045 * np.sin(t_lin_s * np.pi * 1.1) + 0.015 * (1 - t_lin_s)
+        ax_s.plot(x_c_s, eps_curve_s, color="#e879f9", lw=1.7, ls="-.", alpha=0.90, zorder=4)
+        ax_s.plot(x_c_s, pe_curve_s, color="#38bdf8", lw=1.8, ls=":", alpha=0.92, zorder=4)
+        eps_y_s, pe_y_s = float(eps_curve_s[-1]), float(pe_curve_s[-1])
+
+    hi_i_s = int(np.argmax(sm_s))
+    ax_s.scatter([x_c_s[hi_i_s]], [y_c_s[hi_i_s]], color="#f43f5e", s=55, zorder=6)
+    ax_s.text(x_c_s[hi_i_s], min(0.76, y_c_s[hi_i_s] + 0.08), f"最高 {sm_s[hi_i_s]:.1f}\n▼", color="#fb7185", fontsize=12, fontweight="bold", ha="center", fontproperties=fp)
+
+    y_now_s = float(y_c_s[-1])
+    ax_s.axvline(cur_x_s, ymin=0.05, ymax=0.75, color="#e2e8f0", ls=":", lw=1.6)
+    ax_s.scatter([cur_x_s], [y_now_s], s=120, facecolor="#facc15", edgecolor="white", lw=2, zorder=7)
+    ax_s.text(cur_x_s, 0.77, "現在位置", color="#070b14", fontsize=12.5, fontweight="bold", ha="center", fontproperties=fp, bbox=dict(boxstyle="square,pad=0.24", facecolor="white", edgecolor="none"))
+    ax_s.text(cur_x_s - 0.02, y_now_s + 0.04, f"現在 {now_p_s:.0f}", color="white", fontsize=13, fontweight="bold", ha="right", fontproperties=fp)
+
+    if eps_v_s is not None:
+        ax_s.scatter([cur_x_s], [eps_y_s], color="#e879f9", s=55, zorder=6)
+        ax_s.text(cur_x_s + 0.02, eps_y_s, f"EPS {eps_v_s:.1f} 元（粉線）", color="#f0abfc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
+    if pe_v_s is not None:
+        ax_s.scatter([cur_x_s], [pe_y_s], color="#38bdf8", s=55, zorder=6)
+        ax_s.text(cur_x_s + 0.02, pe_y_s, f"PE {pe_v_s:.1f} 倍（藍線）", color="#7dd3fc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
+
+    b_px_s = max(now_p_s * 1.15, ma_now_s[65] * 1.35)
+    a_px_s = now_p_s
+    c_px_s = min(now_p_s * 0.88, max(ma_now_s[65], now_p_s * 0.80))
+    if c_px_s >= a_px_s:
+        c_px_s = a_px_s * 0.90
+    b_pct_s = (b_px_s / now_p_s - 1) * 100
+    c_pct_s = (c_px_s / now_p_s - 1) * 100
+    x_fut_s = np.linspace(cur_x_s, min(stage_right_s - 0.06, cur_x_s + 0.28), 25)
+    yb_s = float(np.clip(y_now_s + b_pct_s / 100 * 0.45, 0.46, 0.72))
+    yc_s = float(np.clip(y_now_s + c_pct_s / 100 * 0.45, 0.20, 0.42))
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, yb_s, len(x_fut_s)), color="#f43f5e", lw=2.4, zorder=8)
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, y_now_s, len(x_fut_s)), color="#e2e8f0", lw=1.9, ls="--", zorder=8)
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, yc_s, len(x_fut_s)), color="#22c55e", lw=2.4, ls="--", zorder=8)
+
+    tx_s = min(stage_right_s - 0.02, x_fut_s[-1] + 0.02)
+    for y_t, txt, fg_c, bg_c in [
+        (yb_s, f"B {b_px_s:.0f} ▲{abs(b_pct_s):.0f}%", "white", "#9f1239"),
+        (y_now_s, f"A {a_px_s:.0f} 持平", "#f8fafc", "#334155"),
+        (yc_s, f"C {c_px_s:.0f} ▼{abs(c_pct_s):.0f}%", "#bbf7d0", "#14532d"),
+    ]:
+        ax_s.text(tx_s, y_t, txt, color=fg_c, fontsize=11.5, fontweight="bold", ha="left", va="center", fontproperties=fp, bbox=dict(boxstyle="round,pad=0.22", facecolor=bg_c, edgecolor="none"))
+
+    ax_s.set_xticks([0.05, 1.05, 2.05, 3.05])
+    ax_s.set_xticklabels([close_s.index[0].strftime("%Y/%m"), "", "", close_s.index[-1].strftime("%Y/%m")], color="#94a3b8", fontsize=11.5)
+
+    for b_ax, txt in [
+        (fig_s.add_axes([0.23, 0.370, 0.24, 0.034], facecolor="#e11d48"), "超額報酬"),
+        (fig_s.add_axes([0.54, 0.370, 0.24, 0.034], facecolor="#6366f1"), "出貨量增"),
+    ]:
+        b_ax.set_xticks([])
+        b_ax.set_yticks([])
+        for sp in b_ax.spines.values():
+            sp.set_visible(False)
+        b_ax.text(0.5, 0.5, txt, color="white", fontsize=14, fontweight="bold", ha="center", va="center", fontproperties=fp)
+    fig_s.text(0.51, 0.346, hint_d.get("seg_note", "經營項目各在哪一段（依代號補充）"), color="#94a3b8", fontsize=11.5, ha="center", fontproperties=fp)
+
+    segs_s = hint_d.get("segments", [("主力業務 1", "待填入營收占比"), ("主力業務 2", "待填入營收占比"), ("主力業務 3", "待填入營收占比"), ("其他業務", "待填入營收占比")])
+    for i, (s_title, s_sub) in enumerate(segs_s[:4]):
+        box = fig_s.add_axes([0.03 + i * 0.235, 0.272, 0.228, 0.068], facecolor="#0f172a")
+        box.set_xticks([])
+        box.set_yticks([])
+        for sp in box.spines.values():
+            sp.set_color("#1e293b")
+        box.text(0.04, 0.68, s_title, color="#38bdf8" if i == 0 else "#f8fafc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+        box.text(0.04, 0.28, s_sub, color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+
+    sum_box = fig_s.add_axes([0.03, 0.182, 0.935, 0.080], facecolor="#0b1220")
+    sum_box.set_xticks([])
+    sum_box.set_yticks([])
+    for sp in sum_box.spines.values():
+        sp.set_color("#1e293b")
+    sum_box.text(0.015, 0.68, badge_s, color="white", fontsize=14.5, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.015, 0.28, f"股價 {now_p_s:.0f} 元 ({as_of_s})｜MA {above_cnt_s}/8", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+    sum_box.text(0.24, 0.68, yoy_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.24, 0.28, pe_txt_s, color="#7dd3fc", fontsize=12, va="center", fontproperties=fp)
+    sum_box.text(0.43, 0.68, margin_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.43, 0.28, ocf_txt_s, color="#cbd5e1", fontsize=12, va="center", fontproperties=fp)
+    sum_box.text(0.70, 0.68, eps_txt_s, color="#f0abfc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.70, 0.28, f"65MA {ma_now_s[65]:.1f} / 260MA {ma_now_s[260]:.1f}", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+
+    bias65_s = (now_p_s / ma_now_s[65] - 1) * 100 if ma_now_s[65] > 0 else 0.0
+    thesis_s = (
+        (f"位置：{stage_label_s}", stage_reason_s),
+        ("還缺：乖離與財報驗證", f"距 65MA {bias65_s:+.0f}%，留意回測"),
+        ("看點：風控與量能", f"參考支撐 {c_px_s:.0f} / 壓力 {b_px_s:.0f}"),
+    )
+    for i, ((th, tb), col) in enumerate(zip(thesis_s, ["#2dd4bf", "#f43f5e", "#facc15"])):
+        tbox = fig_s.add_axes([0.03 + i * 0.315, 0.042, 0.305, 0.122], facecolor="#0f172a")
+        tbox.set_xticks([])
+        tbox.set_yticks([])
+        for sp in tbox.spines.values():
+            sp.set_visible(False)
+        tbox.axvline(0.012, color=col, lw=4.5)
+        tbox.text(0.04, 0.70, th, color=col, fontsize=15, fontweight="bold", va="center", fontproperties=fp)
+        tbox.text(0.04, 0.30, tb, color="#cbd5e1", fontsize=12.8, va="center", fontproperties=fp)
+
+    st.pyplot(fig_s, width="stretch", clear_figure=True)
+
+    if show_zoom_val:
+        st.subheader(f"🔍 滿版放大 MA — {badge_s}（站上 {above_cnt_s}/8）")
+        fig_zs, ax_zs = plt.subplots(figsize=(17.0, 6.6), facecolor=bg_s)
+        ax_zs.set_facecolor(bg_s)
+        x_idx_s = np.arange(len(close_s))
+        for p in plot_ma:
+            ax_zs.plot(x_idx_s, ma_series_s[p].values.astype(float), color=MA_COLORS[p], lw=(2.0 if p in (65, 260) else 1.35), alpha=0.92, label=f"{p}MA")
+        ax_zs.plot(x_idx_s, close_s.values.astype(float), color="#facc15", lw=2.5, zorder=5, label="股價")
+        ax_zs.scatter([len(close_s) - 1], [now_p_s], color="#facc15", edgecolor="white", s=95, zorder=6)
+        tick_pos_s = np.linspace(0, len(close_s) - 1, 6, dtype=int)
+        ax_zs.set_xticks(tick_pos_s)
+        ax_zs.set_xticklabels([close_s.index[i].strftime("%y/%m/%d") for i in tick_pos_s], color="#94a3b8", fontsize=11.5)
+        ax_zs.tick_params(axis="y", colors="#94a3b8", labelsize=11.5)
+        ax_zs.grid(True, alpha=0.18, color="#475569")
+        for sp in ["top", "right"]:
+            ax_zs.spines[sp].set_visible(False)
+        for sp in ["left", "bottom"]:
+            ax_zs.spines[sp].set_color("#334155")
+        leg_s = ax_zs.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=11.5, facecolor="#0f172a", edgecolor="#334155")
+        for txt in leg_s.get_texts():
+            txt.set_color("#e2e8f0")
+            if fp is not None:
+                txt.set_fontproperties(fp)
+        st.pyplot(fig_zs, width="stretch", clear_figure=True, bbox_inches="tight")
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -775,7 +1058,6 @@ def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def s1_est_vol_lots(code_s: str, pref_sfx: str = ""):
-    """回傳 (今日預估量_張, 目前累積量_張, 量能關卡標籤)"""
     now = pd.Timestamp.now(tz="Asia/Taipei")
     open_t = now.replace(hour=9, minute=0, second=0, microsecond=0)
     close_t = now.replace(hour=13, minute=30, second=0, microsecond=0)
@@ -843,8 +1125,6 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
 
     def _job(code_s):
         meta = pool[code_s]
-
-        # 第一關硬門檻：預估量必須 >= 5,000 或 >= 10,000 張
         est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
         min_est = cfg.get("min_est_lots", 0)
         if min_est > 0 and (est_lots is None or est_lots < min_est):
@@ -969,7 +1249,6 @@ s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
 s1_total_pool = len(s1_pool)
 st.caption(f"清單來源：{s1_pool_status}")
 
-# 第一關：掃描前先卡預估量硬門檻
 s1_min_est_lots = st.radio(
     "第一關：預估量硬門檻",
     [5000, 10000, 0],
@@ -1086,28 +1365,36 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
 
     if not view_b.empty:
         pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_b.iterrows()]
-        picked = st.selectbox("快速看圖（不跳回主圖）", pick_opts, key="s1m_quick_pick_v3")
-        p_code = picked.split(" ")[0]
-        p_row = view_b[view_b["代號"] == p_code].iloc[0]
-        p_sfx = p_row.get("來源", ".TW")
+        picked = st.selectbox("Stage 1 內嵌看圖（線+財+數據+滿版MA）", pick_opts, key="s1m_quick_pick_v4")
+        p_code = str(picked.split(" ")[0]).strip()
+        matched = view_b[view_b["代號"].astype(str).str.strip() == p_code]
+        p_row = matched.iloc[0] if not matched.empty else view_b.iloc[0]
+        p_sfx = str(p_row.get("來源", ".TW")).strip()
         if p_sfx not in (".TW", ".TWO"):
             p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
 
         tv_mkt = "TPEX" if p_sfx == ".TWO" else "TWSE"
-        c_link1, c_link2 = st.columns(2)
-        c_link1.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={tv_mkt}%3A{p_code}")
-        c_link2.link_button("開 Yahoo 股市", f"https://tw.stock.yahoo.com/quote/{p_code}{p_sfx}")
+        st.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={tv_mkt}%3A{p_code}")
 
-        p_start = (pd.Timestamp.today() - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
-        s_quick, _ = s1_load_close(p_code, p_start, p_sfx)
-        if not s_quick.empty:
-            q_cols = {
-                "收盤": s_quick,
-                "20MA": s_quick.rolling(20).mean(),
-                "65MA": s_quick.rolling(65).mean(),
-            }
-            df_q = pd.DataFrame(q_cols).tail(120)
-            st.line_chart(df_q, height=240)
+        tv_list = [
+            f"{'TPEX' if (str(r.get('來源', '')).strip() == '.TWO' or r.get('市場') == '上櫃') else 'TWSE'}:{str(r['代號']).strip()}"
+            for _, r in view_b.iterrows()
+        ]
+        st.code(",".join(tv_list), language="text")
+
+        s_opt1, s_opt2, s_opt3 = st.columns(3)
+        s1_ma_mode = s_opt1.selectbox("均線 (MA)", ["全部 8 條", "65 / 260", "不顯示"], index=0, key="s1m_suite_ma")
+        s1_show_fac = s_opt2.checkbox("EPS/PE線", value=True, key="s1m_suite_fac")
+        s1_show_zoom = s_opt3.checkbox("顯示滿版放大圖", value=True, key="s1m_suite_zoom")
+
+        with st.spinner(f"繪製 {p_code} 內嵌圖表中..."):
+            render_stock_suite(
+                target_code=p_code,
+                pref_suffix=p_sfx,
+                ma_mode_val=s1_ma_mode,
+                show_factors_val=s1_show_fac,
+                show_zoom_val=s1_show_zoom,
+            )
 
     st.download_button(
         "下載目前合併結果 CSV",
