@@ -603,7 +603,7 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 分批掃描器（接在 app.py 最下方） =================
+# ================= Stage 1 分批掃描器（含預估量關卡｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
@@ -773,6 +773,39 @@ def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
     return None
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def s1_est_vol_lots(code_s: str, pref_sfx: str = ""):
+    """回傳 (今日預估量_張, 目前累積量_張, 量能關卡標籤)"""
+    now = pd.Timestamp.now(tz="Asia/Taipei")
+    open_t = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    close_t = now.replace(hour=13, minute=30, second=0, microsecond=0)
+    if now <= open_t:
+        elapsed_min = 1.0
+    elif now >= close_t:
+        elapsed_min = 270.0
+    else:
+        elapsed_min = max(1.0, (now - open_t).total_seconds() / 60.0)
+
+    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
+        try:
+            t = yf.Ticker(code_s + sfx)
+            vols = t.history(period="5d", interval="1d")["Volume"].dropna()
+            if vols.empty:
+                continue
+            cur_lots = float(_s1_safe_last_volume(t, vols)) / 1000.0
+            est_lots = cur_lots * (270.0 / elapsed_min)
+            if est_lots > 10000:
+                tier = ">10000張"
+            elif est_lots > 5000:
+                tier = ">5000張"
+            else:
+                tier = "<=5000張"
+            return round(est_lots, 0), round(cur_lots, 0), tier
+        except Exception:
+            pass
+    return None, None, "無資料"
+
+
 def s1_sub_code(bias65: float) -> str:
     return "1-1" if bias65 < 0.05 else ("1-2" if bias65 <= 0.12 else "1-3")
 
@@ -867,6 +900,8 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
         if cfg["use_heat"] and not heat:
             return None
 
+        est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
+
         turn = s1_rt_turnover(code_s, meta["suffix"]) if cfg["use_turn"] else None
         if cfg["use_turn"] and (turn is None or turn < cfg["turn_min"]):
             return None
@@ -884,6 +919,7 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
             "細分": s1_sub_code(bias_pct / 100), "子階段": label_v,
             "現價": round(now_p_v, 2), "MA站數": f"{above_v}/8",
             "65MA乖離%": round(bias_pct, 1), "1日%": round(chg_1d, 1), "5日%": round(chg_5d, 1),
+            "現量(張)": cur_lots, "預估量(張)": est_lots, "量能關卡": vol_tier,
             "週轉%": round(turn, 2) if turn is not None else None,
             "買盤%": round(ratio_mf, 1) if ratio_mf is not None else None,
             "量比": round(vr, 2) if vr is not None else None, "來源": src,
@@ -1021,16 +1057,30 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
     sc_m, sc_s = st.columns(2)
     s1_mkt_p = sc_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key="s1m_mkt")
     s1_sub_p = sc_s.radio("細分", ["全部", "1-1", "1-2", "1-3"], horizontal=True, key="s1m_sub")
+
+    s1_vol_p = st.radio(
+        "預估量關卡（只留超過）",
+        ["超過 5,000 張", "超過 10,000 張", "不限"],
+        index=0,
+        horizontal=True,
+        key="s1m_vol_tier",
+    )
+
     view_b = merged_b.copy()
     if s1_mkt_p != "全部":
         view_b = view_b[view_b["市場"] == s1_mkt_p]
     if s1_sub_p != "全部":
         view_b = view_b[view_b["細分"] == s1_sub_p]
+    if s1_vol_p == "超過 5,000 張":
+        view_b = view_b[view_b["預估量(張)"].fillna(0) > 5000]
+    elif s1_vol_p == "超過 10,000 張":
+        view_b = view_b[view_b["預估量(張)"].fillna(0) > 10000]
+
     st.caption(f"目前已合併：{len(merged_b)} 檔（目前顯示 {len(view_b)} 檔）")
     st.dataframe(view_b, width="stretch")
     st.download_button(
         "下載目前合併結果 CSV",
-        merged_b.to_csv(index=False).encode("utf-8-sig"),
+        view_b.to_csv(index=False).encode("utf-8-sig"),
         file_name="stage1_merged.csv",
         mime="text/csv",
         key="s1m_dl_csv",
