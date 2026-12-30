@@ -603,7 +603,7 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 分批掃描器（含預估量關卡｜接在 app.py 最下方） =================
+# ================= Stage 1 分批掃描器（第一關：預估量硬門檻｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
@@ -794,12 +794,12 @@ def s1_est_vol_lots(code_s: str, pref_sfx: str = ""):
                 continue
             cur_lots = float(_s1_safe_last_volume(t, vols)) / 1000.0
             est_lots = cur_lots * (270.0 / elapsed_min)
-            if est_lots > 10000:
-                tier = ">10000張"
-            elif est_lots > 5000:
-                tier = ">5000張"
+            if est_lots >= 10000:
+                tier = ">=10000張"
+            elif est_lots >= 5000:
+                tier = ">=5000張"
             else:
-                tier = "<=5000張"
+                tier = "<5000張"
             return round(est_lots, 0), round(cur_lots, 0), tier
         except Exception:
             pass
@@ -843,6 +843,13 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
 
     def _job(code_s):
         meta = pool[code_s]
+
+        # 第一關硬門檻：預估量必須 >= 5,000 或 >= 10,000 張
+        est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
+        min_est = cfg.get("min_est_lots", 0)
+        if min_est > 0 and (est_lots is None or est_lots < min_est):
+            return None
+
         s, src = s1_load_close(code_s, start_dt_s, meta["suffix"])
         if s.empty or len(s) < 80:
             return None
@@ -899,8 +906,6 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
         heat = (chg_1d >= cfg["heat_min"]) or (chg_5d >= cfg["heat_min"] * 2)
         if cfg["use_heat"] and not heat:
             return None
-
-        est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
 
         turn = s1_rt_turnover(code_s, meta["suffix"]) if cfg["use_turn"] else None
         if cfg["use_turn"] and (turn is None or turn < cfg["turn_min"]):
@@ -962,6 +967,16 @@ s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
 s1_total_pool = len(s1_pool)
 st.caption(f"清單來源：{s1_pool_status}")
 
+# 第一關：掃描前先卡預估量硬門檻
+s1_min_est_lots = st.radio(
+    "第一關：預估量硬門檻",
+    [5000, 10000, 0],
+    format_func=lambda x: "不限" if x == 0 else f"預估量 >= {x:,} 張",
+    index=0,
+    horizontal=True,
+    key="s1m_min_est_lots",
+)
+
 sf1, sf2 = st.columns(2)
 s1_use_bias65 = sf1.checkbox("勾選：65MA 乖離率", value=True, key="s1m_use_bias65")
 s1_use_heat = sf2.checkbox("勾選：高熱度動能", value=False, key="s1m_use_heat")
@@ -1018,6 +1033,7 @@ if s1_run_batch:
         s1_scan_pool,
         s1_workers,
         {
+            "min_est_lots": int(s1_min_est_lots),
             "use_bias65": s1_use_bias65, "bias_min": s1_bias_min, "bias_max": s1_bias_max,
             "use_heat": s1_use_heat, "heat_min": s1_heat_min,
             "use_turn": s1_use_turn, "turn_min": s1_turn_min,
@@ -1057,25 +1073,11 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
     sc_m, sc_s = st.columns(2)
     s1_mkt_p = sc_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key="s1m_mkt")
     s1_sub_p = sc_s.radio("細分", ["全部", "1-1", "1-2", "1-3"], horizontal=True, key="s1m_sub")
-
-    s1_vol_p = st.radio(
-        "預估量關卡（只留超過）",
-        ["超過 5,000 張", "超過 10,000 張", "不限"],
-        index=0,
-        horizontal=True,
-        key="s1m_vol_tier",
-    )
-
     view_b = merged_b.copy()
     if s1_mkt_p != "全部":
         view_b = view_b[view_b["市場"] == s1_mkt_p]
     if s1_sub_p != "全部":
         view_b = view_b[view_b["細分"] == s1_sub_p]
-    if s1_vol_p == "超過 5,000 張":
-        view_b = view_b[view_b["預估量(張)"].fillna(0) > 5000]
-    elif s1_vol_p == "超過 10,000 張":
-        view_b = view_b[view_b["預估量(張)"].fillna(0) > 10000]
-
     st.caption(f"目前已合併：{len(merged_b)} 檔（目前顯示 {len(view_b)} 檔）")
     st.dataframe(view_b, width="stretch")
     st.download_button(
