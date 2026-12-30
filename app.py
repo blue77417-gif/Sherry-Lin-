@@ -603,7 +603,7 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-    # ================= Stage 1 分批掃描器（接在 app.py 最下方） =================
+# ================= Stage 1 分批掃描器（接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
@@ -765,4 +765,273 @@ def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
             vols = t.history(period="5d", interval="1d")["Volume"].dropna()
             if vols.empty:
                 continue
-            vol_v = _s1_safe_last_volume
+            vol_v = _s1_safe_last_volume(t, vols)
+            if vol_v and vol_v > 0:
+                return float(vol_v / sh * 100.0)
+        except Exception:
+            pass
+    return None
+
+
+def s1_sub_code(bias65: float) -> str:
+    return "1-1" if bias65 < 0.05 else ("1-2" if bias65 <= 0.12 else "1-3")
+
+
+def s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg):
+    bias65 = (now_p_v / ma65_v - 1) if ma65_v > 0 else 0.0
+    eps_up = (eps_v is not None) and (eps_v > 0) and (eps_g is not None) and (eps_g >= 0.15)
+    rev_surge = (yoy_v is not None) and (yoy_v >= 0.25)
+    if (eps_v is not None and eps_v < 0) or (not eps_up and (rev_surge or p_chg >= 0.45) and above_v >= 5):
+        return 1, "初升段（題材/估值先行）"
+    if eps_up and (pe_chg is None or pe_chg >= -0.15):
+        return 2, "主升段（雙引擎）"
+    if above_v >= 7 and ma65_v >= ma260_v and (rev_surge or (eps_v is not None and eps_v > 0)):
+        return 2, "主升段（均線/營收共振）"
+    if eps_up and pe_chg is not None and pe_chg < -0.15:
+        return 3, "末升段（估值壓縮）"
+    if above_v <= 3 or (now_p_v < ma260_v and bias65 < -0.05):
+        return 4, "空頭／整理觀察"
+    return (1 if bias65 >= 0.15 else 4), "待核對（財報缺漏防呆）"
+
+
+def s1_screen_batch(pool, workers, cfg, progress_cb=None):
+    codes = list(pool.keys())
+    stats = {
+        "上市總數": sum(1 for v in pool.values() if v["market"] == "TWSE"),
+        "上櫃總數": sum(1 for v in pool.values() if v["market"] == "TPEX"),
+        "Stage1上市": 0,
+        "Stage1上櫃": 0,
+    }
+    if not codes:
+        return pd.DataFrame(), stats
+
+    start_dt_s = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
+    rows, done = [], 0
+
+    def _job(code_s):
+        meta = pool[code_s]
+        s, src = s1_load_close(code_s, start_dt_s, meta["suffix"])
+        if s.empty or len(s) < 80:
+            return None
+        now_p_v = float(s.iloc[-1])
+        ma65_v = float(s.rolling(65, min_periods=1).mean().iloc[-1])
+        ma260_v = float(s.rolling(260, min_periods=1).mean().iloc[-1])
+        above_v = sum(1 for p in S1_MA_PERIODS if now_p_v >= float(s.rolling(p, min_periods=1).mean().iloc[-1]))
+        bias_pct = (now_p_v / ma65_v - 1) * 100 if ma65_v > 0 else 0.0
+
+        win_s = s.tail(min(len(s), 250))
+        p_chg = float(win_s.iloc[-1] / win_s.iloc[0] - 1) if float(win_s.iloc[0]) > 0 else 0.0
+
+        yoy_v = None
+        rev = s1_fm_get(code_s, "TaiwanStockMonthRevenue", start_dt_s)
+        if not rev.empty and {"revenue_year", "revenue_month", "revenue"} <= set(rev.columns):
+            rev = rev.copy()
+            for col in ("revenue_year", "revenue_month", "revenue"):
+                rev[col] = pd.to_numeric(rev[col], errors="coerce")
+            rev = rev.dropna().sort_values(["revenue_year", "revenue_month"])
+            if not rev.empty:
+                last_r = rev.iloc[-1]
+                yr, mo = int(last_r["revenue_year"]), int(last_r["revenue_month"])
+                prev = rev[(rev["revenue_year"] == yr - 1) & (rev["revenue_month"] == mo)]
+                if not prev.empty and float(prev.iloc[-1]["revenue"]) > 0:
+                    yoy_v = float(last_r["revenue"]) / float(prev.iloc[-1]["revenue"]) - 1
+
+        eps_v, eps_g = None, None
+        fin = s1_fm_get(code_s, "TaiwanStockFinancialStatements", start_dt_s)
+        if not fin.empty and {"date", "type", "value"} <= set(fin.columns):
+            tbl = fin.sort_values("date").pivot_table(index="date", columns="type", values="value", aggfunc="last")
+            if "EPS" in tbl.columns:
+                eps_t4 = pd.to_numeric(tbl["EPS"], errors="coerce").dropna().rolling(4).sum().dropna()
+                if not eps_t4.empty:
+                    eps_v = float(eps_t4.iloc[-1])
+                if len(eps_t4) >= 5 and eps_t4.iloc[-5] > 0:
+                    eps_g = float(eps_t4.iloc[-1] / eps_t4.iloc[-5] - 1)
+
+        pe_chg = None
+        per = s1_fm_get(code_s, "TaiwanStockPER", start_dt_s)
+        if not per.empty and {"date", "PER"} <= set(per.columns):
+            pe_s = pd.to_numeric(per.groupby(per["date"].astype(str).str[:7])["PER"].last(), errors="coerce").dropna()
+            pe_s = pe_s[pe_s > 0]
+            if len(pe_s) >= 7 and pe_s.iloc[-7] > 0:
+                pe_chg = float(pe_s.iloc[-1] / pe_s.iloc[-7] - 1)
+
+        stage_v, label_v = s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg)
+        if stage_v != 1:
+            return None
+        if cfg["use_bias65"] and not (cfg["bias_min"] <= bias_pct <= cfg["bias_max"]):
+            return None
+
+        chg_1d = float((now_p_v / s.iloc[-2] - 1) * 100) if len(s) >= 2 and s.iloc[-2] > 0 else 0.0
+        chg_5d = float((now_p_v / s.iloc[-6] - 1) * 100) if len(s) >= 6 and s.iloc[-6] > 0 else 0.0
+        heat = (chg_1d >= cfg["heat_min"]) or (chg_5d >= cfg["heat_min"] * 2)
+        if cfg["use_heat"] and not heat:
+            return None
+
+        turn = s1_rt_turnover(code_s, meta["suffix"]) if cfg["use_turn"] else None
+        if cfg["use_turn"] and (turn is None or turn < cfg["turn_min"]):
+            return None
+
+        _, ratio_mf = s1_rt_flow(code_s, meta["suffix"]) if cfg["use_flow"] else (None, None)
+        if cfg["use_flow"] and (ratio_mf is None or ratio_mf < cfg["flow_min"]):
+            return None
+
+        vr = s1_rt_vol_ratio(code_s, meta["suffix"], cfg["vol_win"]) if cfg["use_vol"] else None
+        if cfg["use_vol"] and (vr is None or vr < cfg["vol_min"]):
+            return None
+
+        return {
+            "代號": code_s, "名稱": meta["name"], "市場": meta["market_zh"],
+            "細分": s1_sub_code(bias_pct / 100), "子階段": label_v,
+            "現價": round(now_p_v, 2), "MA站數": f"{above_v}/8",
+            "65MA乖離%": round(bias_pct, 1), "1日%": round(chg_1d, 1), "5日%": round(chg_5d, 1),
+            "週轉%": round(turn, 2) if turn is not None else None,
+            "買盤%": round(ratio_mf, 1) if ratio_mf is not None else None,
+            "量比": round(vr, 2) if vr is not None else None, "來源": src,
+        }
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_job, c): c for c in codes}
+        for f in as_completed(futs):
+            done += 1
+            if progress_cb and (done % 15 == 0 or done == len(codes)):
+                progress_cb(done, len(codes))
+            try:
+                r = f.result()
+            except Exception:
+                r = None
+            if r:
+                rows.append(r)
+                stats["Stage1上市" if r["市場"] == "上市" else "Stage1上櫃"] += 1
+
+    if not rows:
+        return pd.DataFrame(), stats
+    return pd.DataFrame(rows).sort_values(["65MA乖離%", "代號"]).reset_index(drop=True), stats
+
+
+st.divider()
+st.session_state.setdefault("s1m_start_idx", 0)
+st.header("🌐 Stage 1 分批掃描器（每批 500 檔）")
+
+sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.0])
+s1_inc_etf = sc1.checkbox("包含 ETF", value=False, key="s1m_inc_etf")
+s1_workers = sc2.slider("併發數", 1, 6, 3, key="s1m_workers")
+if sc3.button("清快取重抓", key="s1m_clear_cache"):
+    st.cache_data.clear()
+    for k in ("s1m_merged_df", "s1m_stats", "s1m_done_batches"):
+        st.session_state.pop(k, None)
+    st.session_state["s1m_start_idx"] = 0
+    st.rerun()
+
+s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
+s1_total_pool = len(s1_pool)
+st.caption(f"清單來源：{s1_pool_status}")
+
+sf1, sf2 = st.columns(2)
+s1_use_bias65 = sf1.checkbox("勾選：65MA 乖離率", value=True, key="s1m_use_bias65")
+s1_use_heat = sf2.checkbox("勾選：高熱度動能", value=False, key="s1m_use_heat")
+s1_use_turn = sf1.checkbox("勾選：即時週轉率", value=False, key="s1m_use_turn")
+s1_use_flow = sf2.checkbox("勾選：即時資金流", value=False, key="s1m_use_flow")
+s1_use_vol = sf2.checkbox("勾選：量能爆量突破", value=False, key="s1m_use_vol")
+
+with st.expander("門檻設定", expanded=False):
+    s1_bias_min, s1_bias_max = st.slider("65MA 乖離%", -30.0, 50.0, (-10.0, 30.0), disabled=not s1_use_bias65, key="s1m_bias")
+    s1_heat_min = st.number_input("高熱度單日漲幅%", 0.0, 50.0, 5.0, disabled=not s1_use_heat, key="s1m_heat")
+    s1_turn_min = st.number_input("週轉率門檻%", 0.0, 100.0, 3.0, disabled=not s1_use_turn, key="s1m_turn")
+    s1_flow_min = st.number_input("買盤力道門檻%", 0.0, 100.0, 55.0, disabled=not s1_use_flow, key="s1m_flow")
+    s1_vol_min = st.number_input("量比門檻", 0.1, 20.0, 1.5, disabled=not s1_use_vol, key="s1m_vol")
+    s1_vol_win = st.number_input("均量週期", 1, 60, 20, disabled=not s1_use_vol, key="s1m_vol_win")
+
+s_s1, s_s2 = st.columns(2)
+s1_batch_size = s_s1.selectbox("每批掃描檔數", [500, 300, 800, s1_total_pool], index=0, key="s1m_batch_size")
+s1_max_start = max(0, s1_total_pool - 1)
+if st.session_state["s1m_start_idx"] > s1_max_start:
+    st.session_state["s1m_start_idx"] = 0
+
+s1_start_idx = s_s2.number_input(
+    "從第幾檔開始（0 為頭）",
+    min_value=0,
+    max_value=s1_max_start,
+    key="s1m_start_idx",
+    step=500,
+)
+
+s1_items = list(s1_pool.items())
+s1_scan_pool = dict(s1_items[int(s1_start_idx) : int(s1_start_idx) + int(s1_batch_size)])
+s1_end_idx = int(s1_start_idx) + len(s1_scan_pool)
+st.caption(f"本批範圍：{int(s1_start_idx)} ～ {s1_end_idx} / 共 {s1_total_pool} 檔")
+
+sb1, sb2, sb3 = st.columns(3)
+s1_run_batch = sb1.button("掃描本批並合併", key="s1m_run_batch")
+s1_next_batch = sb2.button("跳下一批（+500）", key="s1m_next_batch")
+s1_clear_merged = sb3.button("清空已合併結果", key="s1m_clear_merged")
+
+if s1_next_batch:
+    nxt = int(s1_start_idx) + 500
+    st.session_state["s1m_start_idx"] = nxt if nxt < s1_total_pool else 0
+    st.rerun()
+
+if s1_clear_merged:
+    for k in ("s1m_merged_df", "s1m_stats", "s1m_done_batches"):
+        st.session_state.pop(k, None)
+    st.session_state["s1m_start_idx"] = 0
+    st.rerun()
+
+if s1_run_batch:
+    s1_prog = st.progress(0.0, text="本批掃描中...")
+    df_b, st_b = s1_screen_batch(
+        s1_scan_pool,
+        s1_workers,
+        {
+            "use_bias65": s1_use_bias65, "bias_min": s1_bias_min, "bias_max": s1_bias_max,
+            "use_heat": s1_use_heat, "heat_min": s1_heat_min,
+            "use_turn": s1_use_turn, "turn_min": s1_turn_min,
+            "use_flow": s1_use_flow, "flow_min": s1_flow_min,
+            "use_vol": s1_use_vol, "vol_min": s1_vol_min, "vol_win": int(s1_vol_win),
+        },
+        lambda d, t: s1_prog.progress(min(d / t, 1.0), text=f"本批進度：{d} / {t}"),
+    )
+    s1_prog.empty()
+
+    prev_b = st.session_state.get("s1m_merged_df")
+    if isinstance(prev_b, pd.DataFrame) and not prev_b.empty:
+        merged_b = pd.concat([prev_b, df_b], ignore_index=True).drop_duplicates(subset=["代號"], keep="last")
+    else:
+        merged_b = df_b
+    st.session_state["s1m_merged_df"] = merged_b.sort_values(["65MA乖離%", "代號"]).reset_index(drop=True) if not merged_b.empty else merged_b
+    st.session_state["s1m_stats"] = st_b
+
+    done_b = set(st.session_state.get("s1m_done_batches", []))
+    done_b.add(f"{int(s1_start_idx)}-{s1_end_idx}")
+    st.session_state["s1m_done_batches"] = sorted(done_b)
+
+done_b = st.session_state.get("s1m_done_batches", [])
+if done_b:
+    st.caption("已完成批次：" + "、".join(done_b))
+
+st_b = st.session_state.get("s1m_stats")
+if st_b:
+    sm1, sm2, sm3, sm4 = st.columns(4)
+    sm1.metric("本批上市", st_b["上市總數"])
+    sm2.metric("本批上櫃", st_b["上櫃總數"])
+    sm3.metric("本批 Stage 1 上市", st_b["Stage1上市"])
+    sm4.metric("本批 Stage 1 上櫃", st_b["Stage1上櫃"])
+
+merged_b = st.session_state.get("s1m_merged_df")
+if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
+    sc_m, sc_s = st.columns(2)
+    s1_mkt_p = sc_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key="s1m_mkt")
+    s1_sub_p = sc_s.radio("細分", ["全部", "1-1", "1-2", "1-3"], horizontal=True, key="s1m_sub")
+    view_b = merged_b.copy()
+    if s1_mkt_p != "全部":
+        view_b = view_b[view_b["市場"] == s1_mkt_p]
+    if s1_sub_p != "全部":
+        view_b = view_b[view_b["細分"] == s1_sub_p]
+    st.caption(f"目前已合併：{len(merged_b)} 檔（目前顯示 {len(view_b)} 檔）")
+    st.dataframe(view_b, width="stretch")
+    st.download_button(
+        "下載目前合併結果 CSV",
+        merged_b.to_csv(index=False).encode("utf-8-sig"),
+        file_name="stage1_merged.csv",
+        mime="text/csv",
+        key="s1m_dl_csv",
+    )
