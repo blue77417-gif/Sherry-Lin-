@@ -603,7 +603,7 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 分批掃描器（第一關：預估量硬門檻｜接在 app.py 最下方） =================
+# ================= Stage 1 分批掃描器（全新整合版｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
@@ -1083,17 +1083,10 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
         view_b = view_b[view_b["細分"] == s1_sub_p]
     st.caption(f"目前已合併：{len(merged_b)} 檔（目前顯示 {len(view_b)} 檔）")
     st.dataframe(view_b, width="stretch")
-    st.download_button(
-        "下載目前合併結果 CSV",
-        view_b.to_csv(index=False).encode("utf-8-sig"),
-        file_name="stage1_merged.csv",
-        mime="text/csv",
-        key="s1m_dl_csv",
-    )
-        # ================= Stage 1 內嵌快看圖（接在 st.dataframe(view_b, ...) 後面） =================
+
     if not view_b.empty:
         pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_b.iterrows()]
-        picked = st.selectbox("快速看圖（不跳回主圖）", pick_opts, key="s1m_quick_pick_v2")
+        picked = st.selectbox("快速看圖（不跳回主圖）", pick_opts, key="s1m_quick_pick_v3")
         p_code = picked.split(" ")[0]
         p_row = view_b[view_b["代號"] == p_code].iloc[0]
         p_sfx = p_row.get("來源", ".TW")
@@ -1108,12 +1101,18 @@ if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
         p_start = (pd.Timestamp.today() - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
         s_quick, _ = s1_load_close(p_code, p_start, p_sfx)
         if not s_quick.empty:
-            df_q = pd.DataFrame(
-                {
-                    "收盤": s_quick,
-                    "20MA": s_quick.rolling(20).mean(),
-                    "65MA": s_quick.rolling(65).mean(),
-                }
-            ).tail(120)
+            q_cols = {
+                "收盤": s_quick,
+                "20MA": s_quick.rolling(20).mean(),
+                "65MA": s_quick.rolling(65).mean(),
+            }
+            df_q = pd.DataFrame(q_cols).tail(120)
             st.line_chart(df_q, height=240)
-    
+
+    st.download_button(
+        "下載目前合併結果 CSV",
+        view_b.to_csv(index=False).encode("utf-8-sig"),
+        file_name="stage1_merged.csv",
+        mime="text/csv",
+        key="s1m_dl_csv",
+    )
