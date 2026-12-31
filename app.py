@@ -603,13 +603,13 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v4｜接在 app.py 最下方） =================
+# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v5｜接在 app.py 最下方） =================
 import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v4"
+UI_NS = "s2_fresh_v5"
 
 
 def _k(name: str) -> str:
@@ -1210,7 +1210,7 @@ def render_stock_suite_full(
         tick_pos_s = np.linspace(0, len(close_s) - 1, 6, dtype=int)
         ax_zs.set_xticks(tick_pos_s)
         ax_zs.set_xticklabels([close_s.index[i].strftime("%y/%m/%d") for i in tick_pos_s], color="#94a3b8", fontsize=11.5)
-        ax_zs.tick_params(axis="y", colors="#94a3b8", fontsize=11.5)
+        ax_zs.tick_params(axis="y", colors="#94a3b8", labelsize=11.5)
         ax_zs.grid(True, alpha=0.18, color="#475569")
         for sp in ["top", "right"]:
             ax_zs.spines[sp].set_visible(False)
