@@ -603,13 +603,13 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v5｜接在 app.py 最下方） =================
-import io
+# ================= Stage 1 / Stage 2 全互動看板版（s2_fresh_v6｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import plotly.graph_objects as go
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v5"
+UI_NS = "s2_fresh_v6"
 
 
 def _k(name: str) -> str:
@@ -626,19 +626,6 @@ def _reset_s1m_state(clear_cache: bool = False):
         )):
             st.session_state.pop(k, None)
     st.session_state[_k("start_idx_pending")] = 0
-
-
-def _fig_to_png_bytes(fig_obj, dpi: int = 180) -> bytes:
-    buf = io.BytesIO()
-    fig_obj.savefig(
-        buf,
-        format="png",
-        dpi=dpi,
-        facecolor=fig_obj.get_facecolor(),
-        bbox_inches="tight",
-    )
-    buf.seek(0)
-    return buf.getvalue()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -1038,36 +1025,9 @@ def render_stock_suite_full(
     stage_s, stage_label_s, stage_reason_s = classify_stage(now_p_s, ma_now_s, above_cnt_s, yoy_v_s, eps_v_s, eps_g_s, pe_v_s, pe_chg_s, p_chg_s)
 
     bg_s = "#070b14"
-    fig_s = plt.figure(figsize=(17.0, 12.4), facecolor=bg_s)
-    fig_s.text(0.03, 0.946, header_s, color="#facc15", fontsize=31, fontweight="bold", fontproperties=fp)
-    fig_s.text(0.03, 0.916, f"{en_tag_s}  ｜  （線+財+數據）", color="#cbd5e1", fontsize=15.5, fontproperties=fp)
-    x_leg_s = 0.455
-    for p in MA_PERIODS:
-        fig_s.text(x_leg_s, 0.952, f"{p}MA", color=MA_COLORS[p], alpha=1.0 if p in plot_ma else 0.25, fontsize=12.2, fontweight="bold" if p in (65, 260) else "normal", fontproperties=fp)
-        x_leg_s += 0.048
-    fig_s.text(0.965, 0.950, f"MA {above_cnt_s}/8 [{src_s}]", color="#94a3b8", fontsize=12.5, ha="right", fontproperties=fp)
+    st.markdown(f"### {header_s}  <span style='color:#94a3b8;font-size:15px;'>{en_tag_s}｜MA {above_cnt_s}/8 [{src_s}]</span>", unsafe_allow_html=True)
 
-    ax_s = fig_s.add_axes([0.03, 0.415, 0.935, 0.490], facecolor=bg_s)
-    ax_s.set_xlim(0, 4); ax_s.set_ylim(0, 1.05)
-    for sp in ["top", "right"]:
-        ax_s.spines[sp].set_visible(False)
-    for sp in ["left", "bottom"]:
-        ax_s.spines[sp].set_color("#334155")
-    ax_s.set_yticks([0]); ax_s.set_yticklabels(["0"], color="#94a3b8", fontsize=12)
-
-    stage_defs_s = [
-        ("① 初升段", "需求來了，\n供給不足，\n本益比先拉", "#14b8a6"),
-        ("② 主升段", "供給小量增加，\nEPS開始增長，\n本益比維持在高檔往上推", "#f43f5e"),
-        ("③ 末升段", "供給大量出爐，\nEPS跳升，\n本益比下滑", "#3b82f6"),
-        ("④ 空頭", "供需已經平衡，\n獲利持平或下滑，\n本益比繼續下滑", "#a855f7"),
-    ]
-    for i, (title, desc, col) in enumerate(stage_defs_s):
-        ax_s.axvspan(i, i + 1, color=col, alpha=0.22 if i + 1 == stage_s else 0.09)
-        if i:
-            ax_s.axvline(i, color="#1e293b", lw=1.2)
-        ax_s.text(i + 0.03, 0.99, title, color="white", fontsize=19.5, fontweight="bold", va="top", fontproperties=fp)
-        ax_s.text(i + 0.03, 0.87, desc, color="#e2e8f0", fontsize=13.5, va="top", linespacing=1.35, fontproperties=fp)
-
+    # 1. 四階段看板互動圖（無 PNG 下載鈕，可直接拖曳/雙指縮放）
     pos_val = float(pos_override if pos_override is not None else hint_d.get("pos_x", 2.60))
     stage_left_s, stage_right_s = float(stage_s - 1), float(stage_s)
     cur_x_s = stage_left_s + 0.14 + 0.56 * float(np.clip((pos_val - 0.95) / (3.20 - 0.95), 0.0, 1.0))
@@ -1078,37 +1038,30 @@ def render_stock_suite_full(
     x_c_s = np.linspace(max(0.03, stage_left_s - 0.85), cur_x_s, len(c_vals_s))
     y_c_s = 0.25 + 0.42 * np.clip((sm_s - lo_s) / span_s, 0, 1)
 
+    fig_main = go.Figure()
+    stage_defs_s = [
+        (0, 1, "① 初升段", "需求來了／供給不足／本益比先拉", "rgba(20,184,166,0.22)" if stage_s == 1 else "rgba(20,184,166,0.08)"),
+        (1, 2, "② 主升段", "供給小量增／EPS增長／本益比高檔推升", "rgba(244,63,94,0.22)" if stage_s == 2 else "rgba(244,63,94,0.08)"),
+        (2, 3, "③ 末升段", "供給大量出爐／EPS跳升／本益比下滑", "rgba(59,130,246,0.22)" if stage_s == 3 else "rgba(59,130,246,0.08)"),
+        (3, 4, "④ 空頭", "供需平衡／獲利持平或下滑／本益比續滑", "rgba(168,85,247,0.22)" if stage_s == 4 else "rgba(168,85,247,0.08)"),
+    ]
+    for x0, x1, st_title, st_desc, fill_c in stage_defs_s:
+        fig_main.add_vrect(x0=x0, x1=x1, fillcolor=fill_c, line_width=1, line_color="#1e293b")
+        fig_main.add_annotation(x=x0 + 0.03, y=1.01, text=f"<b>{st_title}</b><br><span style='font-size:11px;color:#cbd5e1'>{st_desc}</span>", showarrow=False, xanchor="left", yanchor="top", font=dict(color="white", size=14), align="left")
+
     for p in plot_ma:
         y_m_s = 0.25 + 0.42 * np.clip((ma_series_s[p].values.astype(float) - lo_s) / span_s, 0, 1)
-        ax_s.plot(x_c_s, y_m_s, color=MA_COLORS[p], lw=(1.8 if p in (65, 260) else 1.15), alpha=0.88, zorder=3)
-    ax_s.plot(x_c_s, y_c_s, color="#facc15", lw=2.5, zorder=5)
+        fig_main.add_trace(go.Scatter(x=x_c_s, y=y_m_s, mode="lines", name=f"{p}MA", line=dict(color=MA_COLORS[p], width=(2.2 if p in (65, 260) else 1.2))))
+    fig_main.add_trace(go.Scatter(x=x_c_s, y=y_c_s, mode="lines", name="股價", line=dict(color="#facc15", width=3.0)))
 
-    eps_y_s, pe_y_s = 0.085, 0.160
     if show_factors_val:
         t_lin_s = np.linspace(0, 1, len(c_vals_s))
         eps_curve_s = 0.075 + 0.045 * np.sin(t_lin_s * np.pi * 0.9) + 0.015 * t_lin_s
         pe_curve_s = 0.155 + 0.045 * np.sin(t_lin_s * np.pi * 1.1) + 0.015 * (1 - t_lin_s)
-        ax_s.plot(x_c_s, eps_curve_s, color="#e879f9", lw=1.7, ls="-.", alpha=0.90, zorder=4)
-        ax_s.plot(x_c_s, pe_curve_s, color="#38bdf8", lw=1.8, ls=":", alpha=0.92, zorder=4)
-        eps_y_s, pe_y_s = float(eps_curve_s[-1]), float(pe_curve_s[-1])
-
-    hi_i_s = int(np.argmax(sm_s))
-    ax_s.scatter([x_c_s[hi_i_s]], [y_c_s[hi_i_s]], color="#f43f5e", s=55, zorder=6)
-    ax_s.text(x_c_s[hi_i_s], min(0.76, y_c_s[hi_i_s] + 0.08), f"最高 {sm_s[hi_i_s]:.1f}\n▼", color="#fb7185", fontsize=12, fontweight="bold", ha="center", fontproperties=fp)
+        fig_main.add_trace(go.Scatter(x=x_c_s, y=eps_curve_s, mode="lines", name="EPS曲線", line=dict(color="#e879f9", width=1.8, dash="dashdot")))
+        fig_main.add_trace(go.Scatter(x=x_c_s, y=pe_curve_s, mode="lines", name="PE曲線", line=dict(color="#38bdf8", width=1.8, dash="dot")))
 
     y_now_s = float(y_c_s[-1])
-    ax_s.axvline(cur_x_s, ymin=0.05, ymax=0.75, color="#e2e8f0", ls=":", lw=1.6)
-    ax_s.scatter([cur_x_s], [y_now_s], s=120, facecolor="#facc15", edgecolor="white", lw=2, zorder=7)
-    ax_s.text(cur_x_s, 0.77, "現在位置", color="#070b14", fontsize=12.5, fontweight="bold", ha="center", fontproperties=fp, bbox=dict(boxstyle="square,pad=0.24", facecolor="white", edgecolor="none"))
-    ax_s.text(cur_x_s - 0.02, y_now_s + 0.04, f"現在 {now_p_s:.0f}", color="white", fontsize=13, fontweight="bold", ha="right", fontproperties=fp)
-
-    if eps_v_s is not None:
-        ax_s.scatter([cur_x_s], [eps_y_s], color="#e879f9", s=55, zorder=6)
-        ax_s.text(cur_x_s + 0.02, eps_y_s, f"EPS {eps_v_s:.1f} 元（粉線）", color="#f0abfc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
-    if pe_v_s is not None:
-        ax_s.scatter([cur_x_s], [pe_y_s], color="#38bdf8", s=55, zorder=6)
-        ax_s.text(cur_x_s + 0.02, pe_y_s, f"PE {pe_v_s:.1f} 倍（藍線）", color="#7dd3fc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
-
     b_px_s = max(now_p_s * 1.15, ma_now_s[65] * 1.35)
     a_px_s = now_p_s
     c_px_s = min(now_p_s * 0.88, max(ma_now_s[65], now_p_s * 0.80))
@@ -1116,74 +1069,42 @@ def render_stock_suite_full(
         c_px_s = a_px_s * 0.90
     b_pct_s = (b_px_s / now_p_s - 1) * 100
     c_pct_s = (c_px_s / now_p_s - 1) * 100
-    x_fut_s = np.linspace(cur_x_s, min(stage_right_s - 0.06, cur_x_s + 0.28), 25)
+    x_fut_s = np.linspace(cur_x_s, min(stage_right_s - 0.06, cur_x_s + 0.28), 20)
     yb_s = float(np.clip(y_now_s + b_pct_s / 100 * 0.45, 0.46, 0.72))
     yc_s = float(np.clip(y_now_s + c_pct_s / 100 * 0.45, 0.20, 0.42))
-    ax_s.plot(x_fut_s, np.linspace(y_now_s, yb_s, len(x_fut_s)), color="#f43f5e", lw=2.4, zorder=8)
-    ax_s.plot(x_fut_s, np.linspace(y_now_s, y_now_s, len(x_fut_s)), color="#e2e8f0", lw=1.9, ls="--", zorder=8)
-    ax_s.plot(x_fut_s, np.linspace(y_now_s, yc_s, len(x_fut_s)), color="#22c55e", lw=2.4, ls="--", zorder=8)
-    tx_s = min(stage_right_s - 0.02, x_fut_s[-1] + 0.02)
-    for y_t, txt, fg_c, bg_c in [
-        (yb_s, f"B {b_px_s:.0f} ▲{abs(b_pct_s):.0f}%", "white", "#9f1239"),
-        (y_now_s, f"A {a_px_s:.0f} 持平", "#f8fafc", "#334155"),
-        (yc_s, f"C {c_px_s:.0f} ▼{abs(c_pct_s):.0f}%", "#bbf7d0", "#14532d"),
-    ]:
-        ax_s.text(tx_s, y_t, txt, color=fg_c, fontsize=11.5, fontweight="bold", ha="left", va="center", fontproperties=fp, bbox=dict(boxstyle="round,pad=0.22", facecolor=bg_c, edgecolor="none"))
 
-    ax_s.set_xticks([0.05, 1.05, 2.05, 3.05])
-    ax_s.set_xticklabels([close_s.index[0].strftime("%Y/%m"), "", "", close_s.index[-1].strftime("%Y/%m")], color="#94a3b8", fontsize=11.5)
+    fig_main.add_vline(x=cur_x_s, line_dash="dot", line_color="#e2e8f0", line_width=1.5)
+    fig_main.add_trace(go.Scatter(x=[cur_x_s], y=[y_now_s], mode="markers+text", name="現在位置", text=[f"現在 {now_p_s:.0f}"], textposition="top left", marker=dict(size=12, color="#facc15", line=dict(color="white", width=2))))
+    fig_main.add_trace(go.Scatter(x=x_fut_s, y=np.linspace(y_now_s, yb_s, len(x_fut_s)), mode="lines", name="B情境", line=dict(color="#f43f5e", width=2.5)))
+    fig_main.add_trace(go.Scatter(x=x_fut_s, y=np.linspace(y_now_s, y_now_s, len(x_fut_s)), mode="lines", name="A情境", line=dict(color="#e2e8f0", width=2.0, dash="dash")))
+    fig_main.add_trace(go.Scatter(x=x_fut_s, y=np.linspace(y_now_s, yc_s, len(x_fut_s)), mode="lines", name="C情境", line=dict(color="#22c55e", width=2.5, dash="dash")))
+    fig_main.add_annotation(x=min(stage_right_s - 0.02, x_fut_s[-1] + 0.02), y=yb_s, text=f"B {b_px_s:.0f} ▲{abs(b_pct_s):.0f}%", showarrow=False, bgcolor="#9f1239", font=dict(color="white", size=11))
+    fig_main.add_annotation(x=min(stage_right_s - 0.02, x_fut_s[-1] + 0.02), y=yc_s, text=f"C {c_px_s:.0f} ▼{abs(c_pct_s):.0f}%", showarrow=False, bgcolor="#14532d", font=dict(color="#bbf7d0", size=11))
 
-    for b_ax, txt in [
-        (fig_s.add_axes([0.23, 0.370, 0.24, 0.034], facecolor="#e11d48"), "超額報酬"),
-        (fig_s.add_axes([0.54, 0.370, 0.24, 0.034], facecolor="#6366f1"), "出貨量增"),
-    ]:
-        b_ax.set_xticks([]); b_ax.set_yticks([])
-        for sp in b_ax.spines.values():
-            sp.set_visible(False)
-        b_ax.text(0.5, 0.5, txt, color="white", fontsize=14, fontweight="bold", ha="center", va="center", fontproperties=fp)
-    fig_s.text(0.51, 0.346, hint_d.get("seg_note", "經營項目各在哪一段（依代號補充）"), color="#94a3b8", fontsize=11.5, ha="center", fontproperties=fp)
-
-    segs_s = hint_d.get("segments", [("主力業務 1", "待填入營收占比"), ("主力業務 2", "待填入營收占比"), ("主力業務 3", "待填入營收占比"), ("其他業務", "待填入營收占比")])
-    for i, (s_title, s_sub) in enumerate(segs_s[:4]):
-        box = fig_s.add_axes([0.03 + i * 0.235, 0.272, 0.228, 0.068], facecolor="#0f172a")
-        box.set_xticks([]); box.set_yticks([])
-        for sp in box.spines.values():
-            sp.set_color("#1e293b")
-        box.text(0.04, 0.68, s_title, color="#38bdf8" if i == 0 else "#f8fafc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
-        box.text(0.04, 0.28, s_sub, color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
-
-    sum_box = fig_s.add_axes([0.03, 0.182, 0.935, 0.080], facecolor="#0b1220")
-    sum_box.set_xticks([]); sum_box.set_yticks([])
-    for sp in sum_box.spines.values():
-        sp.set_color("#1e293b")
-    sum_box.text(0.015, 0.68, badge_s, color="white", fontsize=14.5, fontweight="bold", va="center", fontproperties=fp)
-    sum_box.text(0.015, 0.28, f"股價 {now_p_s:.0f} 元 ({as_of_s})｜MA {above_cnt_s}/8", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
-    sum_box.text(0.24, 0.68, yoy_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
-    sum_box.text(0.24, 0.28, pe_txt_s, color="#7dd3fc", fontsize=12, va="center", fontproperties=fp)
-    sum_box.text(0.43, 0.68, margin_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
-    sum_box.text(0.43, 0.28, ocf_txt_s, color="#cbd5e1", fontsize=12, va="center", fontproperties=fp)
-    sum_box.text(0.70, 0.68, eps_txt_s, color="#f0abfc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
-    sum_box.text(0.70, 0.28, f"65MA {ma_now_s[65]:.1f} / 260MA {ma_now_s[260]:.1f}", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
-
-    bias65_s = (now_p_s / ma_now_s[65] - 1) * 100 if ma_now_s[65] > 0 else 0.0
-    thesis_s = (
-        (f"位置：{stage_label_s}", stage_reason_s),
-        ("還缺：乖離與財報驗證", f"距 65MA {bias65_s:+.0f}%，留意回測"),
-        ("看點：風控與量能", f"參考支撐 {c_px_s:.0f} / 壓力 {b_px_s:.0f}"),
+    fig_main.update_layout(
+        height=640,
+        paper_bgcolor=bg_s,
+        plot_bgcolor=bg_s,
+        font=dict(color="#e2e8f0", size=12),
+        dragmode="zoom",
+        hovermode="closest",
+        margin=dict(l=12, r=12, t=36, b=24),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        xaxis=dict(range=[0, 4], showgrid=False),
+        yaxis=dict(range=[0, 1.06], gridcolor="#1e293b", side="right"),
     )
-    for i, ((th, tb), col) in enumerate(zip(thesis_s, ["#2dd4bf", "#f43f5e", "#facc15"])):
-        tbox = fig_s.add_axes([0.03 + i * 0.315, 0.042, 0.305, 0.122], facecolor="#0f172a")
-        tbox.set_xticks([]); tbox.set_yticks([])
-        for sp in tbox.spines.values():
-            sp.set_visible(False)
-        tbox.axvline(0.012, color=col, lw=4.5)
-        tbox.text(0.04, 0.70, th, color=col, fontsize=15, fontweight="bold", va="center", fontproperties=fp)
-        tbox.text(0.04, 0.30, tb, color="#cbd5e1", fontsize=12.8, va="center", fontproperties=fp)
+    st.plotly_chart(fig_main, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
 
-    png_main = _fig_to_png_bytes(fig_s, dpi=180)
-    st.pyplot(fig_s, use_container_width=True, clear_figure=True)
-    st.download_button(f"📥 下載 {code_s} 四階段看板 PNG", data=png_main, file_name=f"{code_s}_stage_board.png", mime="image/png", key=_k(f"{key_prefix}_dl_main_{code_s}"))
+    # 財報與位置摘要卡
+    bias65_s = (now_p_s / ma_now_s[65] - 1) * 100 if ma_now_s[65] > 0 else 0.0
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("股價 / 均線", f"{now_p_s:.0f} 元", f"MA {above_cnt_s}/8")
+    s2.metric("營收 / 本益比", yoy_txt_s, pe_txt_s)
+    s3.metric("毛利 / 現金流", margin_txt_s, ocf_txt_s)
+    s4.metric("EPS / 65MA", eps_txt_s, f"乖離 {bias65_s:+.0f}%")
+    st.info(f"**位置：{stage_label_s}** — {stage_reason_s}｜參考支撐 `{c_px_s:.0f}` / 壓力 `{b_px_s:.0f}`")
 
+    # 2. 滿版放大 MA 互動圖（無 PNG 下載鈕，可直接拖曳/雙指縮放）
     if show_zoom_val:
         st.subheader(f"🔍 滿版放大 MA — {badge_s}（站上 {above_cnt_s}/8）")
         ma_lines = []
@@ -1200,31 +1121,36 @@ def render_stock_suite_full(
             ma_lines.append(f"**{p}MA**：{mark} `{cur_v:.2f}` {arrow} (`{bias_pct:+.1f}%`)")
         st.markdown("  \n".join(ma_lines))
 
-        fig_zs, ax_zs = plt.subplots(figsize=(17.0, 6.6), facecolor=bg_s)
-        ax_zs.set_facecolor(bg_s)
-        x_idx_s = np.arange(len(close_s))
+        fig_pz = go.Figure()
         for p in plot_ma:
-            ax_zs.plot(x_idx_s, ma_series_s[p].values.astype(float), color=MA_COLORS[p], lw=(2.0 if p in (65, 260) else 1.35), alpha=0.92, label=f"{p}MA")
-        ax_zs.plot(x_idx_s, close_s.values.astype(float), color="#facc15", lw=2.5, zorder=5, label="股價")
-        ax_zs.scatter([len(close_s) - 1], [now_p_s], color="#facc15", edgecolor="white", s=95, zorder=6)
-        tick_pos_s = np.linspace(0, len(close_s) - 1, 6, dtype=int)
-        ax_zs.set_xticks(tick_pos_s)
-        ax_zs.set_xticklabels([close_s.index[i].strftime("%y/%m/%d") for i in tick_pos_s], color="#94a3b8", fontsize=11.5)
-        ax_zs.tick_params(axis="y", colors="#94a3b8", labelsize=11.5)
-        ax_zs.grid(True, alpha=0.18, color="#475569")
-        for sp in ["top", "right"]:
-            ax_zs.spines[sp].set_visible(False)
-        for sp in ["left", "bottom"]:
-            ax_zs.spines[sp].set_color("#334155")
-        leg_s = ax_zs.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=11.5, facecolor="#0f172a", edgecolor="#334155")
-        for txt in leg_s.get_texts():
-            txt.set_color("#e2e8f0")
-            if fp is not None:
-                txt.set_fontproperties(fp)
-
-        png_zoom = _fig_to_png_bytes(fig_zs, dpi=200)
-        st.pyplot(fig_zs, use_container_width=True, clear_figure=True, bbox_inches="tight")
-        st.download_button(f"📥 下載 {code_s} 滿版 MA PNG", data=png_zoom, file_name=f"{code_s}_ma_zoom.png", mime="image/png", key=_k(f"{key_prefix}_dl_zoom_{code_s}"))
+            s_ma_p = ma_series_s[p].reindex(close_s.index).ffill()
+            fig_pz.add_trace(go.Scatter(
+                x=close_s.index,
+                y=s_ma_p.values.astype(float),
+                mode="lines",
+                name=f"{p}MA",
+                line=dict(color=MA_COLORS[p], width=(2.4 if p in (65, 260) else 1.5)),
+            ))
+        fig_pz.add_trace(go.Scatter(
+            x=close_s.index,
+            y=close_s.values.astype(float),
+            mode="lines",
+            name="股價",
+            line=dict(color="#facc15", width=3.0),
+        ))
+        fig_pz.update_layout(
+            height=640,
+            paper_bgcolor=bg_s,
+            plot_bgcolor=bg_s,
+            font=dict(color="#e2e8f0", size=12),
+            hovermode="x unified",
+            dragmode="zoom",
+            margin=dict(l=12, r=12, t=36, b=24),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            xaxis=dict(gridcolor="#1e293b", showspikes=True),
+            yaxis=dict(gridcolor="#1e293b", side="right"),
+        )
+        st.plotly_chart(fig_pz, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
 
 
 def render_stage_panel_full(df_part: pd.DataFrame, stage_tag: str, key_sfx: str):
