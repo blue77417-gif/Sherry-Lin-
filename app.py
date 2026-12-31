@@ -603,7 +603,7 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 分批掃描器（全新完整版｜接在 app.py 最下方） =================
+# ================= Stage 1 / Stage 2 分批掃描器（統整完整版｜接在 app.py 最下方） =================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
@@ -1116,12 +1116,15 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
         "上櫃總數": sum(1 for v in pool.values() if v["market"] == "TPEX"),
         "Stage1上市": 0,
         "Stage1上櫃": 0,
+        "Stage2上市": 0,
+        "Stage2上櫃": 0,
     }
     if not codes:
         return pd.DataFrame(), stats
 
     start_dt_s = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
     rows, done = [], 0
+    allowed_stages = set(cfg.get("stages", {1}))
 
     def _job(code_s):
         meta = pool[code_s]
@@ -1176,7 +1179,7 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
                 pe_chg = float(pe_s.iloc[-1] / pe_s.iloc[-7] - 1)
 
         stage_v, label_v = s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg)
-        if stage_v != 1:
+        if stage_v not in allowed_stages:
             return None
         if cfg["use_bias65"] and not (cfg["bias_min"] <= bias_pct <= cfg["bias_max"]):
             return None
@@ -1199,9 +1202,12 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
         if cfg["use_vol"] and (vr is None or vr < cfg["vol_min"]):
             return None
 
+        sub_code = s1_sub_code(bias_pct / 100) if stage_v == 1 else ("2-2" if above_v >= 8 else "2-1")
+
         return {
+            "階段": f"Stage {stage_v}",
             "代號": code_s, "名稱": meta["name"], "市場": meta["market_zh"],
-            "細分": s1_sub_code(bias_pct / 100), "子階段": label_v,
+            "細分": sub_code, "子階段": label_v,
             "現價": round(now_p_v, 2), "MA站數": f"{above_v}/8",
             "65MA乖離%": round(bias_pct, 1), "1日%": round(chg_1d, 1), "5日%": round(chg_5d, 1),
             "現量(張)": cur_lots, "預估量(張)": est_lots, "量能關卡": vol_tier,
@@ -1222,21 +1228,85 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
                 r = None
             if r:
                 rows.append(r)
-                stats["Stage1上市" if r["市場"] == "上市" else "Stage1上櫃"] += 1
+                k = f"{r['階段'].replace(' ', '')}{r['市場']}"
+                if k in stats:
+                    stats[k] += 1
 
     if not rows:
         return pd.DataFrame(), stats
-    return pd.DataFrame(rows).sort_values(["65MA乖離%", "代號"]).reset_index(drop=True), stats
+    return pd.DataFrame(rows).sort_values(["階段", "65MA乖離%", "代號"]).reset_index(drop=True), stats
+
+
+def render_stage_panel(df_part: pd.DataFrame, stage_tag: str, key_sfx: str):
+    if df_part.empty:
+        st.info(f"目前沒有符合 {stage_tag} 的股票。")
+        return
+
+    c_m, c_s = st.columns(2)
+    mkt_p = c_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key=f"mkt_{key_sfx}")
+    sub_opts = ["全部"] + sorted(df_part["細分"].dropna().unique().tolist())
+    sub_p = c_s.radio("細分", sub_opts, horizontal=True, key=f"sub_{key_sfx}")
+
+    view_p = df_part.copy()
+    if mkt_p != "全部":
+        view_p = view_p[view_p["市場"] == mkt_p]
+    if sub_p != "全部":
+        view_p = view_p[view_p["細分"] == sub_p]
+
+    st.caption(f"{stage_tag} 共 {len(df_part)} 檔（目前顯示 {len(view_p)} 檔）")
+    st.dataframe(view_p, width="stretch")
+
+    if not view_p.empty:
+        tv_list = [
+            f"{'TPEX' if (str(r.get('來源', '')).strip() == '.TWO' or r.get('市場') == '上櫃') else 'TWSE'}:{str(r['代號']).strip()}"
+            for _, r in view_p.iterrows()
+        ]
+        st.caption(f"{stage_tag} TradingView Watchlist 匯入字串：")
+        st.code(",".join(tv_list), language="text")
+
+        pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_p.iterrows()]
+        picked = st.selectbox(f"{stage_tag} 內嵌看圖", pick_opts, key=f"pick_{key_sfx}")
+        p_code = str(picked.split(" ")[0]).strip()
+        matched = view_p[view_p["代號"].astype(str).str.strip() == p_code]
+        p_row = matched.iloc[0] if not matched.empty else view_p.iloc[0]
+        p_sfx = str(p_row.get("來源", ".TW")).strip()
+        if p_sfx not in (".TW", ".TWO"):
+            p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
+
+        tv_mkt = "TPEX" if p_sfx == ".TWO" else "TWSE"
+        st.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={tv_mkt}%3A{p_code}")
+
+        o1, o2, o3 = st.columns(3)
+        ma_m = o1.selectbox("均線 (MA)", ["全部 8 條", "65 / 260", "不顯示"], index=0, key=f"ma_{key_sfx}")
+        show_f = o2.toggle("EPS/PE線", value=True, key=f"fac_{key_sfx}")
+        show_z = o3.toggle("滿版放大圖", value=True, key=f"zm_{key_sfx}")
+
+        with st.spinner(f"繪製 {p_code} 圖表中..."):
+            render_stock_suite(
+                target_code=p_code,
+                pref_suffix=p_sfx,
+                ma_mode_val=ma_m,
+                show_factors_val=show_f,
+                show_zoom_val=show_z,
+            )
+
+    st.download_button(
+        f"下載 {stage_tag} CSV",
+        view_p.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{key_sfx}_merged.csv",
+        mime="text/csv",
+        key=f"dl_{key_sfx}",
+    )
 
 
 st.divider()
 if "_s1m_pending_start" in st.session_state:
     st.session_state["s1m_start_idx"] = st.session_state.pop("_s1m_pending_start")
 st.session_state.setdefault("s1m_start_idx", 0)
-st.header("🌐 Stage 1 分批掃描器（每批 500 檔）")
+st.header("🌐 Stage 1 / Stage 2 分批掃描器（每批 500 檔）")
 
 sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.0])
-s1_inc_etf = sc1.checkbox("包含 ETF", value=False, key="s1m_inc_etf")
+s1_inc_etf = sc1.toggle("包含 ETF", value=False, key="s1m_inc_etf_t")
 s1_workers = sc2.slider("併發數", 1, 6, 3, key="s1m_workers")
 if sc3.button("清快取重抓", key="s1m_clear_cache"):
     st.cache_data.clear()
@@ -1249,6 +1319,15 @@ s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
 s1_total_pool = len(s1_pool)
 st.caption(f"清單來源：{s1_pool_status}")
 
+s1_target_stage = st.radio(
+    "掃描目標階段",
+    ["Stage 1", "Stage 2", "Stage 1 + 2"],
+    index=0,
+    horizontal=True,
+    key="s1m_target_stage",
+)
+stage_map = {"Stage 1": {1}, "Stage 2": {2}, "Stage 1 + 2": {1, 2}}
+
 s1_min_est_lots = st.radio(
     "第一關：預估量硬門檻",
     [5000, 10000, 0],
@@ -1259,11 +1338,11 @@ s1_min_est_lots = st.radio(
 )
 
 sf1, sf2 = st.columns(2)
-s1_use_bias65 = sf1.checkbox("勾選：65MA 乖離率", value=True, key="s1m_use_bias65")
-s1_use_heat = sf2.checkbox("勾選：高熱度動能", value=False, key="s1m_use_heat")
-s1_use_turn = sf1.checkbox("勾選：即時週轉率", value=False, key="s1m_use_turn")
-s1_use_flow = sf2.checkbox("勾選：即時資金流", value=False, key="s1m_use_flow")
-s1_use_vol = sf2.checkbox("勾選：量能爆量突破", value=False, key="s1m_use_vol")
+s1_use_bias65 = sf1.toggle("65MA 乖離率", value=True, key="s1m_use_bias65_t")
+s1_use_heat = sf2.toggle("高熱度動能", value=False, key="s1m_use_heat_t")
+s1_use_turn = sf1.toggle("即時週轉率", value=False, key="s1m_use_turn_t")
+s1_use_flow = sf2.toggle("即時資金流", value=False, key="s1m_use_flow_t")
+s1_use_vol = sf2.toggle("量能爆量突破", value=False, key="s1m_use_vol_t")
 
 with st.expander("門檻設定", expanded=False):
     s1_bias_min, s1_bias_max = st.slider("65MA 乖離%", -30.0, 50.0, (-10.0, 30.0), disabled=not s1_use_bias65, key="s1m_bias")
@@ -1315,6 +1394,7 @@ if s1_run_batch:
         s1_scan_pool,
         s1_workers,
         {
+            "stages": stage_map[s1_target_stage],
             "min_est_lots": int(s1_min_est_lots),
             "use_bias65": s1_use_bias65, "bias_min": s1_bias_min, "bias_max": s1_bias_max,
             "use_heat": s1_use_heat, "heat_min": s1_heat_min,
@@ -1331,7 +1411,7 @@ if s1_run_batch:
         merged_b = pd.concat([prev_b, df_b], ignore_index=True).drop_duplicates(subset=["代號"], keep="last")
     else:
         merged_b = df_b
-    st.session_state["s1m_merged_df"] = merged_b.sort_values(["65MA乖離%", "代號"]).reset_index(drop=True) if not merged_b.empty else merged_b
+    st.session_state["s1m_merged_df"] = merged_b.sort_values(["階段", "65MA乖離%", "代號"]).reset_index(drop=True) if not merged_b.empty else merged_b
     st.session_state["s1m_stats"] = st_b
 
     done_b = set(st.session_state.get("s1m_done_batches", []))
@@ -1347,59 +1427,20 @@ if st_b:
     sm1, sm2, sm3, sm4 = st.columns(4)
     sm1.metric("本批上市", st_b["上市總數"])
     sm2.metric("本批上櫃", st_b["上櫃總數"])
-    sm3.metric("本批 Stage 1 上市", st_b["Stage1上市"])
-    sm4.metric("本批 Stage 1 上櫃", st_b["Stage1上櫃"])
+    sm3.metric("S1 上/櫃", f"{st_b['Stage1上市']} / {st_b['Stage1上櫃']}")
+    sm4.metric("S2 上/櫃", f"{st_b['Stage2上市']} / {st_b['Stage2上櫃']}")
 
 merged_b = st.session_state.get("s1m_merged_df")
 if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
-    sc_m, sc_s = st.columns(2)
-    s1_mkt_p = sc_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key="s1m_mkt")
-    s1_sub_p = sc_s.radio("細分", ["全部", "1-1", "1-2", "1-3"], horizontal=True, key="s1m_sub")
-    view_b = merged_b.copy()
-    if s1_mkt_p != "全部":
-        view_b = view_b[view_b["市場"] == s1_mkt_p]
-    if s1_sub_p != "全部":
-        view_b = view_b[view_b["細分"] == s1_sub_p]
-    st.caption(f"目前已合併：{len(merged_b)} 檔（目前顯示 {len(view_b)} 檔）")
-    st.dataframe(view_b, width="stretch")
+    if "階段" in merged_b.columns:
+        df_s1 = merged_b[merged_b["階段"] == "Stage 1"].copy()
+        df_s2 = merged_b[merged_b["階段"] == "Stage 2"].copy()
+    else:
+        df_s1 = merged_b.copy()
+        df_s2 = pd.DataFrame()
 
-    if not view_b.empty:
-        pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_b.iterrows()]
-        picked = st.selectbox("Stage 1 內嵌看圖（線+財+數據+滿版MA）", pick_opts, key="s1m_quick_pick_v4")
-        p_code = str(picked.split(" ")[0]).strip()
-        matched = view_b[view_b["代號"].astype(str).str.strip() == p_code]
-        p_row = matched.iloc[0] if not matched.empty else view_b.iloc[0]
-        p_sfx = str(p_row.get("來源", ".TW")).strip()
-        if p_sfx not in (".TW", ".TWO"):
-            p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
-
-        tv_mkt = "TPEX" if p_sfx == ".TWO" else "TWSE"
-        st.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={tv_mkt}%3A{p_code}")
-
-        tv_list = [
-            f"{'TPEX' if (str(r.get('來源', '')).strip() == '.TWO' or r.get('市場') == '上櫃') else 'TWSE'}:{str(r['代號']).strip()}"
-            for _, r in view_b.iterrows()
-        ]
-        st.code(",".join(tv_list), language="text")
-
-        s_opt1, s_opt2, s_opt3 = st.columns(3)
-        s1_ma_mode = s_opt1.selectbox("均線 (MA)", ["全部 8 條", "65 / 260", "不顯示"], index=0, key="s1m_suite_ma")
-        s1_show_fac = s_opt2.checkbox("EPS/PE線", value=True, key="s1m_suite_fac")
-        s1_show_zoom = s_opt3.checkbox("顯示滿版放大圖", value=True, key="s1m_suite_zoom")
-
-        with st.spinner(f"繪製 {p_code} 內嵌圖表中..."):
-            render_stock_suite(
-                target_code=p_code,
-                pref_suffix=p_sfx,
-                ma_mode_val=s1_ma_mode,
-                show_factors_val=s1_show_fac,
-                show_zoom_val=s1_show_zoom,
-            )
-
-    st.download_button(
-        "下載目前合併結果 CSV",
-        view_b.to_csv(index=False).encode("utf-8-sig"),
-        file_name="stage1_merged.csv",
-        mime="text/csv",
-        key="s1m_dl_csv",
-    )
+    tab_s1, tab_s2 = st.tabs([f"Stage 1 初升段（{len(df_s1)}）", f"Stage 2 主升段（{len(df_s2)}）"])
+    with tab_s1:
+        render_stage_panel(df_s1, "Stage 1", "s1")
+    with tab_s2:
+        render_stage_panel(df_s2, "Stage 2", "s2")
