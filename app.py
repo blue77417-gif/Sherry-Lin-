@@ -603,50 +603,94 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 / Stage 2 全互動看板完整版（s2_fresh_v7｜接在 app.py 最下方） =================
+# ================= 保留原版掃描器 + 可拉大圖 + 返回 App =================
+import base64
+import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 
-S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
-S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v7"
+ORIG_MA = [13, 34, 55, 65, 144, 233, 260, 377]
+ORIG_COLORS = {
+    13: "#f97316", 34: "#eab308", 55: "#22c55e", 65: "#38bdf8",
+    144: "#a855f7", 233: "#ec4899", 260: "#f43f5e", 377: "#94a3b8",
+}
+FM_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
+NS = "orig_s12_v1"
 
 
 def _k(name: str) -> str:
-    return f"{UI_NS}_{name}"
+    return f"{NS}_{name}"
 
 
-def _reset_s1m_state(clear_cache: bool = False):
-    if clear_cache:
-        st.cache_data.clear()
-    for k in list(st.session_state.keys()):
-        if k.startswith((
-            "s1m_",
-            "s2_fresh_",
-            "s2_lite_",
-            "mkt_s",
-            "sub_s",
-            "pick_s",
-            "ma_s",
-            "fac_s",
-            "zm_s",
-            "dl_s",
-        )):
-            st.session_state.pop(k, None)
-    st.session_state[_k("start_idx_pending")] = 0
+def _open_zoom_modal(title: str, fig_or_png, modal_key: str):
+    """在 App 內開可拉大檢視區，並附明確「返回主頁 App」按鈕（不跳離 App）。"""
+    st.session_state[_k("zoom_modal")] = {"title": title, "key": modal_key}
+    if isinstance(fig_or_png, go.Figure):
+        st.session_state[_k("zoom_fig")] = fig_or_png
+        st.session_state.pop(_k("zoom_png_b64"), None)
+    else:
+        st.session_state[_k("zoom_png_b64")] = fig_or_png
+        st.session_state.pop(_k("zoom_fig"), None)
+
+
+def _render_zoom_modal_if_active():
+    meta = st.session_state.get(_k("zoom_modal"))
+    if not meta:
+        return
+    st.markdown("---")
+    top_l, top_r = st.columns([3, 1])
+    top_l.markdown(f"### 🔍 {meta['title']}（可雙指/滾輪拉大）")
+    if top_r.button("⬅️ 返回主頁 App", key=_k("back_home_btn"), use_container_width=True):
+        st.session_state.pop(_k("zoom_modal"), None)
+        st.session_state.pop(_k("zoom_fig"), None)
+        st.session_state.pop(_k("zoom_png_b64"), None)
+        st.rerun()
+
+    fig_obj = st.session_state.get(_k("zoom_fig"))
+    b64_img = st.session_state.get(_k("zoom_png_b64"))
+    if isinstance(fig_obj, go.Figure):
+        fig_obj.update_layout(height=760)
+        fig_obj.update_xaxes(autorange=True, fixedrange=False)
+        fig_obj.update_yaxes(autorange=True, fixedrange=False)
+        st.plotly_chart(
+            fig_obj,
+            use_container_width=True,
+            config={"scrollZoom": True, "displaylogo": False},
+            key=_k(f"modal_plot_{meta['key']}"),
+        )
+    elif b64_img:
+        html = f"""
+        <div style="background:#070b14;padding:8px;border-radius:10px;overflow:auto;max-height:78vh;">
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <button onclick="z=Math.min(4,z+0.5);applyZ();" style="padding:6px 12px;">＋ 放大</button>
+            <button onclick="z=Math.max(1,z-0.5);applyZ();" style="padding:6px 12px;">－ 縮小</button>
+            <button onclick="z=1;applyZ();" style="padding:6px 12px;">重設</button>
+          </div>
+          <img id="zimg" src="data:image/png;base64,{b64_img}" style="width:100%;transform-origin:top left;transition:transform .15s ease;" />
+        </div>
+        <script>
+          let z = 1;
+          function applyZ() {{
+            const el = document.getElementById('zimg');
+            if (el) el.style.transform = 'scale(' + z + ')';
+          }}
+        </script>
+        """
+        components.html(html, height=620, scrolling=True)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def s1_fm_get(code_s: str, dataset: str, start: str) -> pd.DataFrame:
+def orig_fm_get(code_s: str, dataset: str, start: str) -> pd.DataFrame:
     try:
         params = {"dataset": dataset, "data_id": code_s, "start_date": start}
-        if S1_TOKEN:
-            params["token"] = S1_TOKEN
+        if FM_TOKEN:
+            params["token"] = FM_TOKEN
         r = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=12)
         if not r.ok:
             return pd.DataFrame()
@@ -658,21 +702,18 @@ def s1_fm_get(code_s: str, dataset: str, start: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def s1_load_pool(include_etf: bool = False) -> tuple[dict[str, dict], str]:
+def orig_load_pool(include_etf: bool = False) -> tuple[dict[str, dict], str]:
     params = {"dataset": "TaiwanStockInfo"}
-    if S1_TOKEN:
-        params["token"] = S1_TOKEN
-    status, rows = "OK", []
+    if FM_TOKEN:
+        params["token"] = FM_TOKEN
+    rows, status = [], "OK"
     try:
         r = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=25)
-        if not r.ok:
-            status = f"HTTP {r.status_code}"
-        else:
+        if r.ok:
             payload = r.json()
             rows = payload.get("data") or [] if isinstance(payload, dict) else []
-            if not rows:
-                msg = payload.get("msg", "no data") if isinstance(payload, dict) else "格式異常"
-                status = f"空清單 ({msg})"
+        else:
+            status = f"HTTP {r.status_code}"
     except Exception as e:
         status = f"例外: {e}"
 
@@ -691,20 +732,18 @@ def s1_load_pool(include_etf: bool = False) -> tuple[dict[str, dict], str]:
             continue
         if not sid or not name_s:
             continue
-        is_common = sid.isdigit() and len(sid) == 4 and not sid.startswith("00")
-        is_etf = include_etf and sid.startswith("00")
-        if is_common or is_etf:
+        if (sid.isdigit() and len(sid) == 4 and not sid.startswith("00")) or (include_etf and sid.startswith("00")):
             pool[sid] = {"name": name_s, "market": mkt, "market_zh": mkt_zh, "suffix": sfx}
 
     if not pool:
         for sid, name_s in CN.items():
             pool[sid] = {"name": name_s, "market": "TWSE", "market_zh": "上市", "suffix": ".TW"}
-        return pool, f"退回備援清單 ({status})"
+        return pool, f"備援清單 ({status})"
     return pool, f"完整清單 ({len(pool)} 檔)"
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def s1_load_close(code_s: str, start_dt_s: str, pref_sfx: str = ""):
+def orig_load_close(code_s: str, start_dt_s: str, pref_sfx: str = ""):
     order = [pref_sfx] if pref_sfx in (".TW", ".TWO") else []
     for s in (".TW", ".TWO"):
         if s not in order:
@@ -720,166 +759,206 @@ def s1_load_close(code_s: str, start_dt_s: str, pref_sfx: str = ""):
                     return s, sfx
         except Exception:
             pass
-    px = s1_fm_get(code_s, "TaiwanStockPrice", start_dt_s)
+    px = orig_fm_get(code_s, "TaiwanStockPrice", start_dt_s)
     if not px.empty and {"date", "close"} <= set(px.columns):
-        try:
-            s = pd.Series(
-                pd.to_numeric(px["close"], errors="coerce").values,
-                index=to_naive(px["date"]),
-            ).dropna()
-            s = s[~s.index.duplicated(keep="last")].sort_index()
-            if len(s) >= 2:
-                return s, "FinMind"
-        except Exception:
-            pass
+        s = pd.Series(pd.to_numeric(px["close"], errors="coerce").values, index=to_naive(px["date"])).dropna()
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        if len(s) >= 2:
+            return s, "FinMind"
     return pd.Series(dtype=float), ""
 
 
-def _s1_safe_last_volume(ticker_obj, vols: pd.Series):
-    last_v = vols.iloc[-1]
+def _orig_last_vol(t_obj, vols: pd.Series):
     try:
-        fv = ticker_obj.fast_info.get("last_volume")
+        fv = t_obj.fast_info.get("last_volume")
         if fv and fv > 0:
             return fv
     except Exception:
         pass
-    return last_v
+    return vols.iloc[-1]
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def s1_rt_flow(code_s: str, pref_sfx: str = ""):
-    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
-        try:
-            df_i = yf.Ticker(code_s + sfx).history(period="1d", interval="5m").dropna()
-            if len(df_i) < 10:
-                continue
-            tp = (df_i["High"] + df_i["Low"] + df_i["Close"]) / 3.0
-            inflow = tp >= tp.shift(1).bfill()
-            mf = tp * df_i["Volume"]
-            pos, neg = mf[inflow].sum(), mf[~inflow].sum()
-            tot = pos + neg if (pos + neg) != 0 else 1e-6
-            return float((pos - neg) / 1e6), float(pos / tot * 100.0)
-        except Exception:
-            pass
-    return None, None
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def s1_rt_vol_ratio(code_s: str, pref_sfx: str = "", win: int = 20):
-    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
-        try:
-            t = yf.Ticker(code_s + sfx)
-            vols = t.history(period="3mo", interval="1d")["Volume"].dropna()
-            if len(vols) <= win + 1:
-                continue
-            ma_v = vols.iloc[-(win + 1):-1].mean()
-            last_v = _s1_safe_last_volume(t, vols)
-            if ma_v > 0:
-                return float(last_v / ma_v)
-        except Exception:
-            pass
-    return None
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
-    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
-        try:
-            t = yf.Ticker(code_s + sfx)
-            info_d = t.info or {}
-            sh = info_d.get("sharesOutstanding") or info_d.get("floatShares")
-            if not sh or sh <= 0:
-                continue
-            vols = t.history(period="5d", interval="1d")["Volume"].dropna()
-            if vols.empty:
-                continue
-            vol_v = _s1_safe_last_volume(t, vols)
-            if vol_v and vol_v > 0:
-                return float(vol_v / sh * 100.0)
-        except Exception:
-            pass
-    return None
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def s1_est_vol_lots(code_s: str, pref_sfx: str = ""):
+def orig_est_lots(code_s: str, pref_sfx: str = ""):
     now = pd.Timestamp.now(tz="Asia/Taipei")
     open_t = now.replace(hour=9, minute=0, second=0, microsecond=0)
     close_t = now.replace(hour=13, minute=30, second=0, microsecond=0)
-    if now <= open_t:
-        elapsed_min = 1.0
-    elif now >= close_t:
-        elapsed_min = 270.0
-    else:
-        elapsed_min = max(1.0, (now - open_t).total_seconds() / 60.0)
-
+    elapsed = 1.0 if now <= open_t else (270.0 if now >= close_t else max(1.0, (now - open_t).total_seconds() / 60.0))
     for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
         try:
             t = yf.Ticker(code_s + sfx)
             vols = t.history(period="5d", interval="1d")["Volume"].dropna()
             if vols.empty:
                 continue
-            cur_lots = float(_s1_safe_last_volume(t, vols)) / 1000.0
-            est_lots = cur_lots * (270.0 / elapsed_min)
-            if est_lots >= 10000:
-                tier = ">=10000張"
-            elif est_lots >= 5000:
-                tier = ">=5000張"
-            else:
-                tier = "<5000張"
-            return round(est_lots, 0), round(cur_lots, 0), tier
+            cur_l = float(_orig_last_vol(t, vols)) / 1000.0
+            est_l = cur_l * (270.0 / elapsed)
+            tier = ">=10000張" if est_l >= 10000 else (">=5000張" if est_l >= 5000 else "<5000張")
+            return round(est_l, 0), round(cur_l, 0), tier
         except Exception:
             pass
     return None, None, "無資料"
 
 
-def s1_sub_code(bias65: float) -> str:
-    if bias65 < 0.05:
-        return "1-1"
-    if bias65 <= 0.12:
-        return "1-2"
-    return "1-3"
+def orig_sub_code(bias65: float) -> str:
+    return "1-1" if bias65 < 0.05 else ("1-2" if bias65 <= 0.12 else "1-3")
 
 
-def s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg):
-    bias65 = (now_p_v / ma65_v - 1) if ma65_v > 0 else 0.0
-    eps_ok = (eps_v is not None) and (eps_v > 0)
-    eps_up = eps_ok and (eps_g is not None) and (eps_g >= 0.15)
-    rev_surge = (yoy_v is not None) and (yoy_v >= 0.25)
-    ma_bull = (above_v >= 6) and (now_p_v >= ma65_v) and (ma65_v >= ma260_v)
+def orig_classify(now_p, ma65, ma260, above_cnt, yoy_v, eps_v, eps_g, pe_chg, p_chg):
+    bias65 = (now_p / ma65 - 1) if ma65 > 0 else 0.0
+    eps_up = (eps_v is not None and eps_v > 0) and (eps_g is not None and eps_g >= 0.15)
+    rev_surge = (yoy_v is not None and yoy_v >= 0.25)
+    ma_bull = (above_cnt >= 6) and (now_p >= ma65) and (ma65 >= ma260)
     if eps_up and ma_bull and (pe_chg is None or pe_chg >= -0.15):
         return 2, "主升段（雙引擎）"
     if eps_up and pe_chg is not None and pe_chg < -0.15:
         return 3, "末升段（估值壓縮）"
-    if (eps_v is not None and eps_v < 0) or ((rev_surge or p_chg >= 0.35 or bias65 >= 0.15) and above_v >= 5):
+    if (eps_v is not None and eps_v < 0) or ((rev_surge or p_chg >= 0.35 or bias65 >= 0.15) and above_cnt >= 5):
         return 1, "初升段（題材/估值先行）"
-    if above_v <= 3 or (now_p_v < ma260_v and bias65 < -0.05):
+    if above_cnt <= 3 or (now_p < ma260 and bias65 < -0.05):
         return 4, "空頭／整理觀察"
     return 4, "待核對（財報缺漏防呆）"
 
 
-def s1_screen_batch(pool, workers, cfg, progress_cb=None):
+def orig_screen_batch(pool, workers, cfg, progress_cb=None):
     codes = list(pool.keys())
-    stats = {
-        "上市總數": sum(1 for v in pool.values() if v["market"] == "TWSE"),
-        "上櫃總數": sum(1 for v in pool.values() if v["market"] == "TPEX"),
-        "Stage1上市": 0,
-        "Stage1上櫃": 0,
-        "Stage2上市": 0,
-        "Stage2上櫃": 0,
-    }
+    stats = {"上市總數": sum(1 for v in pool.values() if v["market"] == "TWSE"),
+             "上櫃總數": sum(1 for v in pool.values() if v["market"] == "TPEX"),
+             "Stage1上市": 0, "Stage1上櫃": 0, "Stage2上市": 0, "Stage2上櫃": 0}
     if not codes:
         return pd.DataFrame(), stats
-    start_dt_s = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
+    start_dt = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
     rows, done = [], 0
-    allowed_stages = set(cfg.get("stages", {1}))
+    allowed = set(cfg.get("stages", {1, 2}))
 
     def _job(code_s):
         meta = pool[code_s]
-        est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
-        if cfg.get("min_est_lots", 0) > 0 and (est_lots is None or est_lots < cfg["min_est_lots"]):
+        est_l, cur_l, tier = orig_est_lots(code_s, meta["suffix"])
+        if cfg.get("min_est_lots", 0) > 0 and (est_l is None or est_l < cfg["min_est_lots"]):
             return None
-        s, src = s1_load_close(code_s, start_dt_s, meta["suffix"])
+        s, src = orig_load_close(code_s, start_dt, meta["suffix"])
         if s.empty or len(s) < 80:
             return None
-        now_p
+        now_p = float(s.iloc[-1])
+        ma65 = float(s.rolling(65, min_periods=1).mean().iloc[-1])
+        ma260 = float(s.rolling(260, min_periods=1).mean().iloc[-1])
+        above_cnt = sum(1 for p in ORIG_MA if now_p >= float(s.rolling(p, min_periods=1).mean().iloc[-1]))
+        bias_pct = (now_p / ma65 - 1) * 100 if ma65 > 0 else 0.0
+        win_s = s.tail(min(len(s), 250))
+        p_chg = float(win_s.iloc[-1] / win_s.iloc[0] - 1) if float(win_s.iloc[0]) > 0 else 0.0
+
+        yoy_v = None
+        rev = orig_fm_get(code_s, "TaiwanStockMonthRevenue", start_dt)
+        if not rev.empty and {"revenue_year", "revenue_month", "revenue"} <= set(rev.columns):
+            rev = rev.copy()
+            for col in ("revenue_year", "revenue_month", "revenue"):
+                rev[col] = pd.to_numeric(rev[col], errors="coerce")
+            rev = rev.dropna().sort_values(["revenue_year", "revenue_month"])
+            if not rev.empty:
+                lr = rev.iloc[-1]
+                prev = rev[(rev["revenue_year"] == int(lr["revenue_year"]) - 1) & (rev["revenue_month"] == int(lr["revenue_month"]))]
+                if not prev.empty and float(prev.iloc[-1]["revenue"]) > 0:
+                    yoy_v = float(lr["revenue"]) / float(prev.iloc[-1]["revenue"]) - 1
+
+        eps_v, eps_g = None, None
+        fin = orig_fm_get(code_s, "TaiwanStockFinancialStatements", start_dt)
+        if not fin.empty and {"date", "type", "value"} <= set(fin.columns):
+            tbl = fin.sort_values("date").pivot_table(index="date", columns="type", values="value", aggfunc="last")
+            if "EPS" in tbl.columns:
+                et4 = pd.to_numeric(tbl["EPS"], errors="coerce").dropna().rolling(4).sum().dropna()
+                if not et4.empty:
+                    eps_v = float(et4.iloc[-1])
+                if len(et4) >= 5 and et4.iloc[-5] > 0:
+                    eps_g = float(et4.iloc[-1] / et4.iloc[-5] - 1)
+
+        pe_chg = None
+        per = orig_fm_get(code_s, "TaiwanStockPER", start_dt)
+        if not per.empty and {"date", "PER"} <= set(per.columns):
+            ps = pd.to_numeric(per.groupby(per["date"].astype(str).str[:7])["PER"].last(), errors="coerce").dropna()
+            ps = ps[ps > 0]
+            if len(ps) >= 7 and ps.iloc[-7] > 0:
+                pe_chg = float(ps.iloc[-1] / ps.iloc[-7] - 1)
+
+        stg, lbl = orig_classify(now_p, ma65, ma260, above_cnt, yoy_v, eps_v, eps_g, pe_chg, p_chg)
+        if stg not in allowed:
+            return None
+        if cfg["use_bias65"] and not (cfg["bias_min"] <= bias_pct <= cfg["bias_max"]):
+            return None
+        chg_1d = float((now_p / s.iloc[-2] - 1) * 100) if len(s) >= 2 and s.iloc[-2] > 0 else 0.0
+        chg_5d = float((now_p / s.iloc[-6] - 1) * 100) if len(s) >= 6 and s.iloc[-6] > 0 else 0.0
+        if cfg["use_heat"] and not ((chg_1d >= cfg["heat_min"]) or (chg_5d >= cfg["heat_min"] * 2)):
+            return None
+
+        sub_code = orig_sub_code(bias_pct / 100) if stg == 1 else ("2-2" if above_cnt >= 8 else "2-1")
+        return {
+            "階段": f"Stage {stg}", "代號": code_s, "名稱": meta["name"], "市場": meta["market_zh"],
+            "細分": sub_code, "子階段": lbl, "現價": round(now_p, 2), "MA站數": f"{above_cnt}/8",
+            "65MA乖離%": round(bias_pct, 1), "1日%": round(chg_1d, 1), "5日%": round(chg_5d, 1),
+            "現量(張)": cur_l, "預估量(張)": est_l, "量能關卡": tier, "來源": src,
+        }
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_job, c): c for c in codes}
+        for f in as_completed(futs):
+            done += 1
+            if progress_cb and (done % 15 == 0 or done == len(codes)):
+                progress_cb(done, len(codes))
+            try:
+                res = f.result()
+            except Exception:
+                res = None
+            if res:
+                rows.append(res)
+                k = f"{res['階段'].replace(' ', '')}{res['市場']}"
+                if k in stats:
+                    stats[k] += 1
+    if not rows:
+        return pd.DataFrame(), stats
+    return pd.DataFrame(rows).sort_values(["階段", "65MA乖離%", "代號"]).reset_index(drop=True), stats
+
+
+def render_orig_stock_detail(code_s: str, pref_sfx: str, key_sfx: str):
+    start_s = "2024-06-01"
+    fetch_s = (pd.to_datetime(start_s) - pd.DateOffset(months=36)).strftime("%Y-%m-%d")
+    close_full, src_s = orig_load_close(code_s, fetch_s, pref_sfx)
+    if close_full.empty:
+        st.warning(f"{code_s} 查無價格資料")
+        return
+    ma_full = {p: close_full.rolling(p, min_periods=1).mean() for p in ORIG_MA}
+    close_s = close_full[close_full.index >= pd.to_datetime(start_s).normalize()]
+    if len(close_s) < 2:
+        close_s = close_full
+    ma_s = {p: ma_full[p].reindex(close_s.index).ffill() for p in ORIG_MA}
+    now_p = float(close_s.iloc[-1])
+    above_cnt = sum(1 for p in ORIG_MA if now_p >= float(ma_s[p].iloc[-1]))
+
+    # 滿版放大 MA 列表（貼近第二張圖視覺）
+    st.subheader(f"🔍 滿版放大 MA — {code_s}（站上 {above_cnt}/8）")
+    lines = []
+    for p in ORIG_MA:
+        arr = ma_s[p].dropna()
+        cur_v = float(arr.iloc[-1])
+        prev_v = float(arr.iloc[-2]) if len(arr) >= 2 else cur_v
+        arrow = "⬆️" if cur_v > prev_v else ("⬇️" if cur_v < prev_v else "➡️")
+        mark = "✅" if now_p >= cur_v else "❌"
+        bias = (now_p / cur_v - 1) * 100 if cur_v > 0 else 0.0
+        lines.append(f"**{p}MA** ： {mark} `{cur_v:.2f}` {arrow} (`{bias:+.1f}%`)")
+    st.markdown("  \n".join(lines))
+
+    # 可拉大的互動 MA 圖（不跳離 App）
+    fig_ma = go.Figure()
+    for p in ORIG_MA:
+        fig_ma.add_trace(go.Scatter(
+            x=close_s.index, y=ma_s[p].values.astype(float),
+            mode="lines", name=f"{p}MA", line=dict(color=ORIG_COLORS[p], width=(2.4 if p in (65, 260) else 1.4)),
+        ))
+    fig_ma.add_trace(go.Scatter(x=close_s.index, y=close_s.values.astype(float), mode="lines", name="股價", line=dict(color="#facc15", width=3.0)))
+    fig_ma.update_layout(
+        height=460, paper_bgcolor="#070b14", plot_bgcolor="#070b14",
+        font=dict(color="#e2e8f0", size=12), dragmode="zoom", hovermode="x unified",
+        margin=dict(l=10, r=10, t=56, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.10, x=0),
+        xaxis=dict(gridcolor="#1e293b", autorange=True, fixedrange=False),
+        yaxis=dict(gridcolor="#1e293b", side="right", autorange=True, fixedrange=False),
+    )
+    fig_ma.update_yaxes(autorange=True, fixedrange=False)
+    st.plotly_
