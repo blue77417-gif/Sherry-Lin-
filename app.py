@@ -625,4 +625,4 @@ def render_stock_suite(
     pref_prefix: str = "",
     start_override: str = "",
     pos_override: float | None = None,
-    ma_mode_val: str = "全部—
+    ma_mode_val: str = "全部 8 條",
