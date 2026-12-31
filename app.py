@@ -604,7 +604,7 @@ if show_zoom:
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
 
-    with tab_s1:
+    tab_s1, tab_s2 = st.tabs(["Stage 1", "Stage 2"])
         render_stage_panel_full(df_s1, "Stage 1", "s1")
     with tab_s2:
         render_stage_panel_full(df_s2, "Stage 2", "s2")
