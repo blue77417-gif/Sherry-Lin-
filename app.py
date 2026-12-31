@@ -608,7 +608,7 @@ if show_zoom:
         render_stage_panel_full(df_s1, "Stage 1", "s1")
     with tab_s2:
         render_stage_panel_full(df_s2, "Stage 2", "s2")
-# ================= Stage 1 / Stage 2 跳新頁看圖版（s2_fresh_v8_tab） =================
+# ================= Stage 1 / Stage 2 完整整理版（s2_fresh_v9_clean） =================
 import io
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -616,7 +616,7 @@ from pathlib import Path
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v8_tab"
+UI_NS = "s2_fresh_v9_clean"
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_DIR.mkdir(exist_ok=True)
@@ -872,7 +872,7 @@ def s1_screen_batch(pool, workers, cfg, progress_cb=None):
         return pd.DataFrame(), stats
     start_dt_s = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
     rows, done = [], 0
-    allowed_stages = set(cfg.get("stages", {1}))
+    allowed_stages = set(cfg.get("stages", {1, 2}))
 
     def _job(code_s):
         meta = pool[code_s]
@@ -1303,7 +1303,7 @@ s1_inc_etf = st.session_state.get(_k("inc_etf"), False)
 s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
 s1_total_pool = len(s1_pool)
 st.caption(f"清單來源：{s1_pool_status}")
-s1_target_stage = st.radio("掃描目標階段", ["Stage 1", "Stage 2", "Stage 1 + 2"], index=0, horizontal=True, key=_k("stage"))
+s1_target_stage = st.radio("掃描目標階段", ["Stage 1 + 2", "Stage 1", "Stage 2"], index=0, horizontal=True, key=_k("stage"))
 stage_map = {"Stage 1": {1}, "Stage 2": {2}, "Stage 1 + 2": {1, 2}}
 s1_min_est_lots = st.radio("第一關：預估量硬門檻", [5000, 10000, 0], format_func=lambda x: "不限" if x == 0 else f"預估量 >= {x:,} 張", index=0, horizontal=True, key=_k("min_lots"))
 s1_use_bias65 = st.checkbox("勾選：65MA 乖離率", value=True, key=_k("use_bias65"))
@@ -1373,10 +1373,14 @@ if st_b:
     sm3.metric("S1 上/櫃", f"{st_b['Stage1上市']} / {st_b['Stage1上櫃']}"); sm4.metric("S2 上/櫃", f"{st_b['Stage2上市']} / {st_b['Stage2上櫃']}")
 merged_b = st.session_state.get(_k("merged_df"))
 if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
-    df_s1 = merged_b[merged_b["階段"] == "Stage 1"].copy() if "階段" in merged_b.columns else merged_b.copy()
-    df_s2 = merged_b[merged_b["階段"] == "Stage 2"].copy() if "階段" in merged_b.columns else pd.DataFrame()
-    tab_s1, tab_s2 = st.tabs([f"Stage 1 初升段（{len(df_s1)}）", f"Stage 2 主升段（{len(df_s2)}）"])
-    with tab_s1:
+    if "階段" in merged_b.columns:
+        df_s1 = merged_b[merged_b["階段"].isin(["Stage 1", "Stage 2"])].copy()
+        df_s2 = merged_b[merged_b["階段"] == "Stage 2"].copy()
+    else:
+        df_s1 = merged_b.copy()
+        df_s2 = pd.DataFrame()
+    _tabs = st.tabs([f"Stage 1 飆股／初升段（{len(df_s1)}）", f"Stage 2 主升段（{len(df_s2)}）"])
+    with _tabs[0]:
         render_stage_panel_full(df_s1, "Stage 1", "s1")
-    with tab_s2:
+    with _tabs[1]:
         render_stage_panel_full(df_s2, "Stage 2", "s2")
