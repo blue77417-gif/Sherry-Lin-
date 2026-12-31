@@ -603,13 +603,23 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v5｜接在 app.py 最下方） =================
+
+    with tab_s1:
+        render_stage_panel_full(df_s1, "Stage 1", "s1")
+    with tab_s2:
+        render_stage_panel_full(df_s2, "Stage 2", "s2")
+# ================= Stage 1 / Stage 2 跳新頁看圖版（s2_fresh_v8_tab） =================
 import io
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v5"
+UI_NS = "s2_fresh_v8_tab"
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(exist_ok=True)
 
 
 def _k(name: str) -> str:
@@ -628,7 +638,7 @@ def _reset_s1m_state(clear_cache: bool = False):
     st.session_state[_k("start_idx_pending")] = 0
 
 
-def _fig_to_png_bytes(fig_obj, dpi: int = 180) -> bytes:
+def _fig_to_png_bytes(fig_obj, dpi: int = 220) -> bytes:
     buf = io.BytesIO()
     fig_obj.savefig(
         buf,
@@ -639,6 +649,20 @@ def _fig_to_png_bytes(fig_obj, dpi: int = 180) -> bytes:
     )
     buf.seek(0)
     return buf.getvalue()
+
+
+def _save_and_open_tab_button(png_bytes: bytes, filename: str, label: str):
+    out_path = STATIC_DIR / filename
+    out_path.write_bytes(png_bytes)
+    url = f"app/static/{filename}?v={int(time.time())}"
+    st.markdown(
+        f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
+        f'style="display:block;text-align:center;padding:11px 14px;margin:4px 0;'
+        f'background:#1e293b;color:#f8fafc;border:1px solid #475569;'
+        f'border-radius:10px;text-decoration:none;font-size:15px;font-weight:700;">'
+        f'🖼️ {label}</a>',
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -1180,9 +1204,10 @@ def render_stock_suite_full(
         tbox.text(0.04, 0.70, th, color=col, fontsize=15, fontweight="bold", va="center", fontproperties=fp)
         tbox.text(0.04, 0.30, tb, color="#cbd5e1", fontsize=12.8, va="center", fontproperties=fp)
 
-    png_main = _fig_to_png_bytes(fig_s, dpi=180)
-    st.pyplot(fig_s, use_container_width=True, clear_figure=True)
-    st.download_button(f"📥 下載 {code_s} 四階段看板 PNG", data=png_main, file_name=f"{code_s}_stage_board.png", mime="image/png", key=_k(f"{key_prefix}_dl_main_{code_s}"))
+    png_main = _fig_to_png_bytes(fig_s, dpi=220)
+    plt.close(fig_s)
+    st.image(png_main, use_container_width=True)
+    _save_and_open_tab_button(png_main, f"{code_s}_stage_board.png", f"跳新頁看 {code_s} 四階段看板原圖")
 
     if show_zoom_val:
         st.subheader(f"🔍 滿版放大 MA — {badge_s}（站上 {above_cnt_s}/8）")
@@ -1222,9 +1247,10 @@ def render_stock_suite_full(
             if fp is not None:
                 txt.set_fontproperties(fp)
 
-        png_zoom = _fig_to_png_bytes(fig_zs, dpi=200)
-        st.pyplot(fig_zs, use_container_width=True, clear_figure=True, bbox_inches="tight")
-        st.download_button(f"📥 下載 {code_s} 滿版 MA PNG", data=png_zoom, file_name=f"{code_s}_ma_zoom.png", mime="image/png", key=_k(f"{key_prefix}_dl_zoom_{code_s}"))
+        png_zoom = _fig_to_png_bytes(fig_zs, dpi=240)
+        plt.close(fig_zs)
+        st.image(png_zoom, use_container_width=True)
+        _save_and_open_tab_button(png_zoom, f"{code_s}_ma_zoom.png", f"跳新頁看 {code_s} 滿版 MA 原圖")
 
 
 def render_stage_panel_full(df_part: pd.DataFrame, stage_tag: str, key_sfx: str):
@@ -1254,7 +1280,9 @@ def render_stage_panel_full(df_part: pd.DataFrame, stage_tag: str, key_sfx: str)
         if p_sfx not in (".TW", ".TWO"):
             p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
         st.caption(f"表格判定：{p_row.get('階段', '')}｜{p_row.get('細分', '')}｜{p_row.get('子階段', '')}")
-        st.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={'TPEX' if p_sfx == '.TWO' else 'TWSE'}%3A{p_code}")
+        c_tv, c_top = st.columns([2, 1])
+        c_tv.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={'TPEX' if p_sfx == '.TWO' else 'TWSE'}%3A{p_code}")
+        c_top.markdown('<a href="#top" style="display:inline-block;padding:8px 12px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;text-decoration:none;">⬆️ 回頂部</a>', unsafe_allow_html=True)
         o1, o2, o3 = st.columns(3)
         ma_m = o1.selectbox("均線 (MA)", ["全部 8 條", "65 / 260", "不顯示"], index=0, key=_k(f"ma_{key_sfx}"))
         show_f = o2.toggle("EPS/PE線", value=True, key=_k(f"fac_{key_sfx}"))
@@ -1263,6 +1291,7 @@ def render_stage_panel_full(df_part: pd.DataFrame, stage_tag: str, key_sfx: str)
     st.download_button(f"下載 {stage_tag} CSV", view_p.to_csv(index=False).encode("utf-8-sig"), file_name=f"{key_sfx}_full.csv", mime="text/csv", key=_k(f"dl_{key_sfx}"))
 
 
+st.markdown('<div id="top"></div>', unsafe_allow_html=True)
 st.divider()
 st.session_state.setdefault(_k("start_idx"), 0)
 st.header("🌐 Stage 1 / Stage 2 分批掃描器")
