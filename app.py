@@ -603,13 +603,13 @@ if show_zoom:
             txt.set_fontproperties(fp)
 
     st.pyplot(fig_z, use_container_width=True, clear_figure=True, bbox_inches="tight")
-# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v3｜接在 app.py 最下方） =================
+# ================= Stage 1 / Stage 2 完整看板版（s2_fresh_v4｜接在 app.py 最下方） =================
 import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 S1_MA_PERIODS = [13, 34, 55, 65, 144, 233, 260, 377]
 S1_TOKEN = st.secrets.get("FINMIND_TOKEN", "") if hasattr(st, "secrets") else ""
-UI_NS = "s2_fresh_v3"
+UI_NS = "s2_fresh_v4"
 
 
 def _k(name: str) -> str:
@@ -620,14 +620,23 @@ def _reset_s1m_state(clear_cache: bool = False):
     if clear_cache:
         st.cache_data.clear()
     for k in list(st.session_state.keys()):
-        if k.startswith(("s1m_", "s2_fresh_", "s2_lite_", "mkt_s", "sub_s", "pick_s", "ma_s", "fac_s", "zm_s", "dl_s")):
+        if k.startswith((
+            "s1m_", "s2_fresh_", "s2_lite_",
+            "mkt_s", "sub_s", "pick_s", "ma_s", "fac_s", "zm_s", "dl_s",
+        )):
             st.session_state.pop(k, None)
     st.session_state[_k("start_idx_pending")] = 0
 
 
 def _fig_to_png_bytes(fig_obj, dpi: int = 180) -> bytes:
     buf = io.BytesIO()
-    fig_obj.savefig(buf, format="png", dpi=dpi, facecolor=fig_obj.get_facecolor(), bbox_inches="tight")
+    fig_obj.savefig(
+        buf,
+        format="png",
+        dpi=dpi,
+        facecolor=fig_obj.get_facecolor(),
+        bbox_inches="tight",
+    )
     buf.seek(0)
     return buf.getvalue()
 
@@ -786,5 +795,559 @@ def s1_rt_turnover(code_s: str, pref_sfx: str = ""):
     return None
 
 
-@st.cache_data(ttl=300, show
+@st.cache_data(ttl=300, show_spinner=False)
+def s1_est_vol_lots(code_s: str, pref_sfx: str = ""):
+    now = pd.Timestamp.now(tz="Asia/Taipei")
+    open_t = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    close_t = now.replace(hour=13, minute=30, second=0, microsecond=0)
+    elapsed_min = 1.0 if now <= open_t else (270.0 if now >= close_t else max(1.0, (now - open_t).total_seconds() / 60.0))
+    for sfx in ([pref_sfx] if pref_sfx in (".TW", ".TWO") else [".TW", ".TWO"]):
+        try:
+            t = yf.Ticker(code_s + sfx)
+            vols = t.history(period="5d", interval="1d")["Volume"].dropna()
+            if vols.empty:
+                continue
+            cur_lots = float(_s1_safe_last_volume(t, vols)) / 1000.0
+            est_lots = cur_lots * (270.0 / elapsed_min)
+            tier = ">=10000張" if est_lots >= 10000 else (">=5000張" if est_lots >= 5000 else "<5000張")
+            return round(est_lots, 0), round(cur_lots, 0), tier
+        except Exception:
+            pass
+    return None, None, "無資料"
 
+
+def s1_sub_code(bias65: float) -> str:
+    return "1-1" if bias65 < 0.05 else ("1-2" if bias65 <= 0.12 else "1-3")
+
+
+def s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg):
+    bias65 = (now_p_v / ma65_v - 1) if ma65_v > 0 else 0.0
+    eps_ok = (eps_v is not None) and (eps_v > 0)
+    eps_up = eps_ok and (eps_g is not None) and (eps_g >= 0.15)
+    rev_surge = (yoy_v is not None) and (yoy_v >= 0.25)
+    ma_bull = (above_v >= 6) and (now_p_v >= ma65_v) and (ma65_v >= ma260_v)
+    if eps_up and ma_bull and (pe_chg is None or pe_chg >= -0.15):
+        return 2, "主升段（雙引擎）"
+    if eps_up and pe_chg is not None and pe_chg < -0.15:
+        return 3, "末升段（估值壓縮）"
+    if (eps_v is not None and eps_v < 0) or ((rev_surge or p_chg >= 0.35 or bias65 >= 0.15) and above_v >= 5):
+        return 1, "初升段（題材/估值先行）"
+    if above_v <= 3 or (now_p_v < ma260_v and bias65 < -0.05):
+        return 4, "空頭／整理觀察"
+    return 4, "待核對（財報缺漏防呆）"
+
+
+def s1_screen_batch(pool, workers, cfg, progress_cb=None):
+    codes = list(pool.keys())
+    stats = {
+        "上市總數": sum(1 for v in pool.values() if v["market"] == "TWSE"),
+        "上櫃總數": sum(1 for v in pool.values() if v["market"] == "TPEX"),
+        "Stage1上市": 0, "Stage1上櫃": 0, "Stage2上市": 0, "Stage2上櫃": 0,
+    }
+    if not codes:
+        return pd.DataFrame(), stats
+    start_dt_s = (pd.Timestamp.today() - pd.Timedelta(days=840)).strftime("%Y-%m-%d")
+    rows, done = [], 0
+    allowed_stages = set(cfg.get("stages", {1}))
+
+    def _job(code_s):
+        meta = pool[code_s]
+        est_lots, cur_lots, vol_tier = s1_est_vol_lots(code_s, meta["suffix"])
+        if cfg.get("min_est_lots", 0) > 0 and (est_lots is None or est_lots < cfg["min_est_lots"]):
+            return None
+        s, src = s1_load_close(code_s, start_dt_s, meta["suffix"])
+        if s.empty or len(s) < 80:
+            return None
+        now_p_v = float(s.iloc[-1])
+        ma65_v = float(s.rolling(65, min_periods=1).mean().iloc[-1])
+        ma260_v = float(s.rolling(260, min_periods=1).mean().iloc[-1])
+        above_v = sum(1 for p in S1_MA_PERIODS if now_p_v >= float(s.rolling(p, min_periods=1).mean().iloc[-1]))
+        bias_pct = (now_p_v / ma65_v - 1) * 100 if ma65_v > 0 else 0.0
+        win_s = s.tail(min(len(s), 250))
+        p_chg = float(win_s.iloc[-1] / win_s.iloc[0] - 1) if float(win_s.iloc[0]) > 0 else 0.0
+
+        yoy_v = None
+        rev = s1_fm_get(code_s, "TaiwanStockMonthRevenue", start_dt_s)
+        if not rev.empty and {"revenue_year", "revenue_month", "revenue"} <= set(rev.columns):
+            rev = rev.copy()
+            for col in ("revenue_year", "revenue_month", "revenue"):
+                rev[col] = pd.to_numeric(rev[col], errors="coerce")
+            rev = rev.dropna().sort_values(["revenue_year", "revenue_month"])
+            if not rev.empty:
+                last_r = rev.iloc[-1]
+                yr, mo = int(last_r["revenue_year"]), int(last_r["revenue_month"])
+                prev = rev[(rev["revenue_year"] == yr - 1) & (rev["revenue_month"] == mo)]
+                if not prev.empty and float(prev.iloc[-1]["revenue"]) > 0:
+                    yoy_v = float(last_r["revenue"]) / float(prev.iloc[-1]["revenue"]) - 1
+
+        eps_v, eps_g = None, None
+        fin = s1_fm_get(code_s, "TaiwanStockFinancialStatements", start_dt_s)
+        if not fin.empty and {"date", "type", "value"} <= set(fin.columns):
+            tbl = fin.sort_values("date").pivot_table(index="date", columns="type", values="value", aggfunc="last")
+            if "EPS" in tbl.columns:
+                eps_t4 = pd.to_numeric(tbl["EPS"], errors="coerce").dropna().rolling(4).sum().dropna()
+                if not eps_t4.empty:
+                    eps_v = float(eps_t4.iloc[-1])
+                if len(eps_t4) >= 5 and eps_t4.iloc[-5] > 0:
+                    eps_g = float(eps_t4.iloc[-1] / eps_t4.iloc[-5] - 1)
+
+        pe_chg = None
+        per = s1_fm_get(code_s, "TaiwanStockPER", start_dt_s)
+        if not per.empty and {"date", "PER"} <= set(per.columns):
+            pe_s = pd.to_numeric(per.groupby(per["date"].astype(str).str[:7])["PER"].last(), errors="coerce").dropna()
+            pe_s = pe_s[pe_s > 0]
+            if len(pe_s) >= 7 and pe_s.iloc[-7] > 0:
+                pe_chg = float(pe_s.iloc[-1] / pe_s.iloc[-7] - 1)
+
+        stage_v, label_v = s1_classify_simple(now_p_v, ma65_v, ma260_v, above_v, yoy_v, eps_v, eps_g, pe_chg, p_chg)
+        if stage_v not in allowed_stages:
+            return None
+        if cfg["use_bias65"] and not (cfg["bias_min"] <= bias_pct <= cfg["bias_max"]):
+            return None
+        chg_1d = float((now_p_v / s.iloc[-2] - 1) * 100) if len(s) >= 2 and s.iloc[-2] > 0 else 0.0
+        chg_5d = float((now_p_v / s.iloc[-6] - 1) * 100) if len(s) >= 6 and s.iloc[-6] > 0 else 0.0
+        if cfg["use_heat"] and not ((chg_1d >= cfg["heat_min"]) or (chg_5d >= cfg["heat_min"] * 2)):
+            return None
+        turn = s1_rt_turnover(code_s, meta["suffix"]) if cfg["use_turn"] else None
+        if cfg["use_turn"] and (turn is None or turn < cfg["turn_min"]):
+            return None
+        _, ratio_mf = s1_rt_flow(code_s, meta["suffix"]) if cfg["use_flow"] else (None, None)
+        if cfg["use_flow"] and (ratio_mf is None or ratio_mf < cfg["flow_min"]):
+            return None
+        vr = s1_rt_vol_ratio(code_s, meta["suffix"], cfg["vol_win"]) if cfg["use_vol"] else None
+        if cfg["use_vol"] and (vr is None or vr < cfg["vol_min"]):
+            return None
+
+        sub_code = s1_sub_code(bias_pct / 100) if stage_v == 1 else ("2-2" if above_v >= 8 else "2-1")
+        return {
+            "階段": f"Stage {stage_v}", "代號": code_s, "名稱": meta["name"], "市場": meta["market_zh"],
+            "細分": sub_code, "子階段": label_v, "現價": round(now_p_v, 2), "MA站數": f"{above_v}/8",
+            "65MA乖離%": round(bias_pct, 1), "1日%": round(chg_1d, 1), "5日%": round(chg_5d, 1),
+            "現量(張)": cur_lots, "預估量(張)": est_lots, "量能關卡": vol_tier,
+            "週轉%": round(turn, 2) if turn is not None else None,
+            "買盤%": round(ratio_mf, 1) if ratio_mf is not None else None,
+            "量比": round(vr, 2) if vr is not None else None, "來源": src,
+        }
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_job, c): c for c in codes}
+        for f in as_completed(futs):
+            done += 1
+            if progress_cb and (done % 15 == 0 or done == len(codes)):
+                progress_cb(done, len(codes))
+            try:
+                r = f.result()
+            except Exception:
+                r = None
+            if r:
+                rows.append(r)
+                k = f"{r['階段'].replace(' ', '')}{r['市場']}"
+                if k in stats:
+                    stats[k] += 1
+    if not rows:
+        return pd.DataFrame(), stats
+    return pd.DataFrame(rows).sort_values(["階段", "65MA乖離%", "代號"]).reset_index(drop=True), stats
+
+
+def render_stock_suite_full(
+    target_code: str,
+    pref_suffix: str = "",
+    start_override: str = "",
+    pos_override: float | None = None,
+    ma_mode_val: str = "全部 8 條",
+    show_factors_val: bool = True,
+    show_zoom_val: bool = True,
+    key_prefix: str = "s1",
+):
+    code_s = str(target_code).strip().upper().replace(".TW", "").replace(".TWO", "")
+    if not code_s:
+        return
+    hint_d = META_HINTS.get(code_s, {})
+    start_s = (start_override or "").strip() or hint_d.get("start", "2024-06-01")
+    fetch_s = (pd.to_datetime(start_s) - pd.DateOffset(months=36)).strftime("%Y-%m-%d")
+    plot_ma = MA_PERIODS if ma_mode_val == "全部 8 條" else ([65, 260] if ma_mode_val == "65 / 260" else [])
+
+    close_full_s, src_s = load_price(code_s, fetch_s)
+    if pref_suffix in (".TW", ".TWO") and src_s not in (".TW", ".TWO"):
+        src_s = pref_suffix
+    name_s, en_tag_s = resolve_stock_name(code_s, src_s)
+    header_s = f"{code_s} {name_s}" if name_s != code_s else code_s
+    badge_s = header_s
+
+    ma_full_s = {p: close_full_s.rolling(p, min_periods=1).mean() for p in MA_PERIODS}
+    close_s = close_full_s[close_full_s.index >= pd.to_datetime(start_s).normalize()]
+    if len(close_s) < 2:
+        close_s = close_full_s
+    ma_series_s = {p: ma_full_s[p].reindex(close_s.index).ffill() for p in MA_PERIODS}
+
+    now_p_s = float(close_s.iloc[-1])
+    ma_now_s = {p: float(ma_series_s[p].iloc[-1]) for p in MA_PERIODS}
+    above_cnt_s = sum(1 for p in MA_PERIODS if now_p_s >= ma_now_s[p])
+    as_of_s = close_s.index[-1].strftime("%m/%d")
+    p_chg_s = float(close_s.iloc[-1] / close_s.iloc[0] - 1)
+
+    yoy_txt_s, yoy_v_s = "營收年增 --", None
+    rev_s = fm_get(code_s, "TaiwanStockMonthRevenue", fetch_s)
+    if not rev_s.empty and {"revenue_year", "revenue_month", "revenue"} <= set(rev_s.columns):
+        rev_s = rev_s.copy()
+        for col in ("revenue_year", "revenue_month", "revenue"):
+            rev_s[col] = pd.to_numeric(rev_s[col], errors="coerce")
+        rev_s = rev_s.dropna().sort_values(["revenue_year", "revenue_month"])
+        if not rev_s.empty:
+            last_r = rev_s.iloc[-1]
+            yr, mo = int(last_r["revenue_year"]), int(last_r["revenue_month"])
+            prev_r = rev_s[(rev_s["revenue_year"] == yr - 1) & (rev_s["revenue_month"] == mo)]
+            if not prev_r.empty and float(prev_r.iloc[-1]["revenue"]) > 0:
+                yoy_v_s = float(last_r["revenue"]) / float(prev_r.iloc[-1]["revenue"]) - 1
+                yoy_txt_s = f"{mo}月營收 年增{yoy_v_s * 100:+.0f}%"
+
+    margin_txt_s, ocf_txt_s = "毛利率 --", "營業現金流 --"
+    eps_v_s, eps_g_s, eps_txt_s = None, None, "近四季 EPS --"
+    fin_s = fm_get(code_s, "TaiwanStockFinancialStatements", fetch_s)
+    if not fin_s.empty and {"date", "type", "value"} <= set(fin_s.columns):
+        tbl_s = fin_s.sort_values("date").pivot_table(index="date", columns="type", values="value", aggfunc="last")
+        if {"GrossProfit", "Revenue"} <= set(tbl_s.columns):
+            gm_s = (pd.to_numeric(tbl_s["GrossProfit"], errors="coerce") / pd.to_numeric(tbl_s["Revenue"], errors="coerce").replace(0, np.nan) * 100).dropna().tail(3)
+            if len(gm_s) >= 2:
+                margin_txt_s = "毛利率 " + "→".join(f"{x:.1f}" for x in gm_s.values) + f"% {'▲' if gm_s.iloc[-1] >= gm_s.iloc[-2] else '▼'}"
+        if "EPS" in tbl_s.columns:
+            eps_t4_s = pd.to_numeric(tbl_s["EPS"], errors="coerce").dropna().rolling(4).sum().dropna()
+            if not eps_t4_s.empty:
+                eps_v_s = float(eps_t4_s.iloc[-1])
+                eps_txt_s = f"近四季 EPS {eps_v_s:.1f} 元"
+            if len(eps_t4_s) >= 5 and eps_t4_s.iloc[-5] > 0:
+                eps_g_s = float(eps_t4_s.iloc[-1] / eps_t4_s.iloc[-5] - 1)
+        for k in ("CashFlowsFromOperatingActivities", "OperatingCashFlow"):
+            if k in tbl_s.columns:
+                ocf_s = pd.to_numeric(tbl_s[k], errors="coerce").dropna()
+                if not ocf_s.empty:
+                    ocf_txt_s = f"前季營業現金 {float(ocf_s.iloc[-1]) / 1e8:+.1f} 億"
+                break
+
+    pe_v_s, pe_chg_s, pe_txt_s = None, None, "本益比 --"
+    per_s = fm_get(code_s, "TaiwanStockPER", fetch_s)
+    if not per_s.empty and {"date", "PER"} <= set(per_s.columns):
+        pe_series = pd.to_numeric(per_s.groupby(per_s["date"].astype(str).str[:7])["PER"].last(), errors="coerce").dropna()
+        pe_series = pe_series[pe_series > 0]
+        if not pe_series.empty:
+            pe_v_s = float(pe_series.iloc[-1])
+            pe_txt_s = f"本益比 {pe_v_s:.1f} 倍"
+        if len(pe_series) >= 7 and pe_series.iloc[-7] > 0:
+            pe_chg_s = float(pe_series.iloc[-1] / pe_series.iloc[-7] - 1)
+
+    stage_s, stage_label_s, stage_reason_s = classify_stage(now_p_s, ma_now_s, above_cnt_s, yoy_v_s, eps_v_s, eps_g_s, pe_v_s, pe_chg_s, p_chg_s)
+
+    bg_s = "#070b14"
+    fig_s = plt.figure(figsize=(17.0, 12.4), facecolor=bg_s)
+    fig_s.text(0.03, 0.946, header_s, color="#facc15", fontsize=31, fontweight="bold", fontproperties=fp)
+    fig_s.text(0.03, 0.916, f"{en_tag_s}  ｜  （線+財+數據）", color="#cbd5e1", fontsize=15.5, fontproperties=fp)
+    x_leg_s = 0.455
+    for p in MA_PERIODS:
+        fig_s.text(x_leg_s, 0.952, f"{p}MA", color=MA_COLORS[p], alpha=1.0 if p in plot_ma else 0.25, fontsize=12.2, fontweight="bold" if p in (65, 260) else "normal", fontproperties=fp)
+        x_leg_s += 0.048
+    fig_s.text(0.965, 0.950, f"MA {above_cnt_s}/8 [{src_s}]", color="#94a3b8", fontsize=12.5, ha="right", fontproperties=fp)
+
+    ax_s = fig_s.add_axes([0.03, 0.415, 0.935, 0.490], facecolor=bg_s)
+    ax_s.set_xlim(0, 4); ax_s.set_ylim(0, 1.05)
+    for sp in ["top", "right"]:
+        ax_s.spines[sp].set_visible(False)
+    for sp in ["left", "bottom"]:
+        ax_s.spines[sp].set_color("#334155")
+    ax_s.set_yticks([0]); ax_s.set_yticklabels(["0"], color="#94a3b8", fontsize=12)
+
+    stage_defs_s = [
+        ("① 初升段", "需求來了，\n供給不足，\n本益比先拉", "#14b8a6"),
+        ("② 主升段", "供給小量增加，\nEPS開始增長，\n本益比維持在高檔往上推", "#f43f5e"),
+        ("③ 末升段", "供給大量出爐，\nEPS跳升，\n本益比下滑", "#3b82f6"),
+        ("④ 空頭", "供需已經平衡，\n獲利持平或下滑，\n本益比繼續下滑", "#a855f7"),
+    ]
+    for i, (title, desc, col) in enumerate(stage_defs_s):
+        ax_s.axvspan(i, i + 1, color=col, alpha=0.22 if i + 1 == stage_s else 0.09)
+        if i:
+            ax_s.axvline(i, color="#1e293b", lw=1.2)
+        ax_s.text(i + 0.03, 0.99, title, color="white", fontsize=19.5, fontweight="bold", va="top", fontproperties=fp)
+        ax_s.text(i + 0.03, 0.87, desc, color="#e2e8f0", fontsize=13.5, va="top", linespacing=1.35, fontproperties=fp)
+
+    pos_val = float(pos_override if pos_override is not None else hint_d.get("pos_x", 2.60))
+    stage_left_s, stage_right_s = float(stage_s - 1), float(stage_s)
+    cur_x_s = stage_left_s + 0.14 + 0.56 * float(np.clip((pos_val - 0.95) / (3.20 - 0.95), 0.0, 1.0))
+    c_vals_s = close_s.values.astype(float)
+    sm_s = pd.Series(c_vals_s).ffill().bfill().rolling(5, min_periods=1, center=True).mean().values
+    lo_s, hi_s = np.quantile(sm_s, 0.01), np.quantile(sm_s, 0.99)
+    span_s = hi_s - lo_s if hi_s != lo_s else 1.0
+    x_c_s = np.linspace(max(0.03, stage_left_s - 0.85), cur_x_s, len(c_vals_s))
+    y_c_s = 0.25 + 0.42 * np.clip((sm_s - lo_s) / span_s, 0, 1)
+
+    for p in plot_ma:
+        y_m_s = 0.25 + 0.42 * np.clip((ma_series_s[p].values.astype(float) - lo_s) / span_s, 0, 1)
+        ax_s.plot(x_c_s, y_m_s, color=MA_COLORS[p], lw=(1.8 if p in (65, 260) else 1.15), alpha=0.88, zorder=3)
+    ax_s.plot(x_c_s, y_c_s, color="#facc15", lw=2.5, zorder=5)
+
+    eps_y_s, pe_y_s = 0.085, 0.160
+    if show_factors_val:
+        t_lin_s = np.linspace(0, 1, len(c_vals_s))
+        eps_curve_s = 0.075 + 0.045 * np.sin(t_lin_s * np.pi * 0.9) + 0.015 * t_lin_s
+        pe_curve_s = 0.155 + 0.045 * np.sin(t_lin_s * np.pi * 1.1) + 0.015 * (1 - t_lin_s)
+        ax_s.plot(x_c_s, eps_curve_s, color="#e879f9", lw=1.7, ls="-.", alpha=0.90, zorder=4)
+        ax_s.plot(x_c_s, pe_curve_s, color="#38bdf8", lw=1.8, ls=":", alpha=0.92, zorder=4)
+        eps_y_s, pe_y_s = float(eps_curve_s[-1]), float(pe_curve_s[-1])
+
+    hi_i_s = int(np.argmax(sm_s))
+    ax_s.scatter([x_c_s[hi_i_s]], [y_c_s[hi_i_s]], color="#f43f5e", s=55, zorder=6)
+    ax_s.text(x_c_s[hi_i_s], min(0.76, y_c_s[hi_i_s] + 0.08), f"最高 {sm_s[hi_i_s]:.1f}\n▼", color="#fb7185", fontsize=12, fontweight="bold", ha="center", fontproperties=fp)
+
+    y_now_s = float(y_c_s[-1])
+    ax_s.axvline(cur_x_s, ymin=0.05, ymax=0.75, color="#e2e8f0", ls=":", lw=1.6)
+    ax_s.scatter([cur_x_s], [y_now_s], s=120, facecolor="#facc15", edgecolor="white", lw=2, zorder=7)
+    ax_s.text(cur_x_s, 0.77, "現在位置", color="#070b14", fontsize=12.5, fontweight="bold", ha="center", fontproperties=fp, bbox=dict(boxstyle="square,pad=0.24", facecolor="white", edgecolor="none"))
+    ax_s.text(cur_x_s - 0.02, y_now_s + 0.04, f"現在 {now_p_s:.0f}", color="white", fontsize=13, fontweight="bold", ha="right", fontproperties=fp)
+
+    if eps_v_s is not None:
+        ax_s.scatter([cur_x_s], [eps_y_s], color="#e879f9", s=55, zorder=6)
+        ax_s.text(cur_x_s + 0.02, eps_y_s, f"EPS {eps_v_s:.1f} 元（粉線）", color="#f0abfc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
+    if pe_v_s is not None:
+        ax_s.scatter([cur_x_s], [pe_y_s], color="#38bdf8", s=55, zorder=6)
+        ax_s.text(cur_x_s + 0.02, pe_y_s, f"PE {pe_v_s:.1f} 倍（藍線）", color="#7dd3fc", fontsize=11.5, fontweight="bold", va="center", fontproperties=fp)
+
+    b_px_s = max(now_p_s * 1.15, ma_now_s[65] * 1.35)
+    a_px_s = now_p_s
+    c_px_s = min(now_p_s * 0.88, max(ma_now_s[65], now_p_s * 0.80))
+    if c_px_s >= a_px_s:
+        c_px_s = a_px_s * 0.90
+    b_pct_s = (b_px_s / now_p_s - 1) * 100
+    c_pct_s = (c_px_s / now_p_s - 1) * 100
+    x_fut_s = np.linspace(cur_x_s, min(stage_right_s - 0.06, cur_x_s + 0.28), 25)
+    yb_s = float(np.clip(y_now_s + b_pct_s / 100 * 0.45, 0.46, 0.72))
+    yc_s = float(np.clip(y_now_s + c_pct_s / 100 * 0.45, 0.20, 0.42))
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, yb_s, len(x_fut_s)), color="#f43f5e", lw=2.4, zorder=8)
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, y_now_s, len(x_fut_s)), color="#e2e8f0", lw=1.9, ls="--", zorder=8)
+    ax_s.plot(x_fut_s, np.linspace(y_now_s, yc_s, len(x_fut_s)), color="#22c55e", lw=2.4, ls="--", zorder=8)
+    tx_s = min(stage_right_s - 0.02, x_fut_s[-1] + 0.02)
+    for y_t, txt, fg_c, bg_c in [
+        (yb_s, f"B {b_px_s:.0f} ▲{abs(b_pct_s):.0f}%", "white", "#9f1239"),
+        (y_now_s, f"A {a_px_s:.0f} 持平", "#f8fafc", "#334155"),
+        (yc_s, f"C {c_px_s:.0f} ▼{abs(c_pct_s):.0f}%", "#bbf7d0", "#14532d"),
+    ]:
+        ax_s.text(tx_s, y_t, txt, color=fg_c, fontsize=11.5, fontweight="bold", ha="left", va="center", fontproperties=fp, bbox=dict(boxstyle="round,pad=0.22", facecolor=bg_c, edgecolor="none"))
+
+    ax_s.set_xticks([0.05, 1.05, 2.05, 3.05])
+    ax_s.set_xticklabels([close_s.index[0].strftime("%Y/%m"), "", "", close_s.index[-1].strftime("%Y/%m")], color="#94a3b8", fontsize=11.5)
+
+    for b_ax, txt in [
+        (fig_s.add_axes([0.23, 0.370, 0.24, 0.034], facecolor="#e11d48"), "超額報酬"),
+        (fig_s.add_axes([0.54, 0.370, 0.24, 0.034], facecolor="#6366f1"), "出貨量增"),
+    ]:
+        b_ax.set_xticks([]); b_ax.set_yticks([])
+        for sp in b_ax.spines.values():
+            sp.set_visible(False)
+        b_ax.text(0.5, 0.5, txt, color="white", fontsize=14, fontweight="bold", ha="center", va="center", fontproperties=fp)
+    fig_s.text(0.51, 0.346, hint_d.get("seg_note", "經營項目各在哪一段（依代號補充）"), color="#94a3b8", fontsize=11.5, ha="center", fontproperties=fp)
+
+    segs_s = hint_d.get("segments", [("主力業務 1", "待填入營收占比"), ("主力業務 2", "待填入營收占比"), ("主力業務 3", "待填入營收占比"), ("其他業務", "待填入營收占比")])
+    for i, (s_title, s_sub) in enumerate(segs_s[:4]):
+        box = fig_s.add_axes([0.03 + i * 0.235, 0.272, 0.228, 0.068], facecolor="#0f172a")
+        box.set_xticks([]); box.set_yticks([])
+        for sp in box.spines.values():
+            sp.set_color("#1e293b")
+        box.text(0.04, 0.68, s_title, color="#38bdf8" if i == 0 else "#f8fafc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+        box.text(0.04, 0.28, s_sub, color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+
+    sum_box = fig_s.add_axes([0.03, 0.182, 0.935, 0.080], facecolor="#0b1220")
+    sum_box.set_xticks([]); sum_box.set_yticks([])
+    for sp in sum_box.spines.values():
+        sp.set_color("#1e293b")
+    sum_box.text(0.015, 0.68, badge_s, color="white", fontsize=14.5, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.015, 0.28, f"股價 {now_p_s:.0f} 元 ({as_of_s})｜MA {above_cnt_s}/8", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+    sum_box.text(0.24, 0.68, yoy_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.24, 0.28, pe_txt_s, color="#7dd3fc", fontsize=12, va="center", fontproperties=fp)
+    sum_box.text(0.43, 0.68, margin_txt_s, color="#e2e8f0", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.43, 0.28, ocf_txt_s, color="#cbd5e1", fontsize=12, va="center", fontproperties=fp)
+    sum_box.text(0.70, 0.68, eps_txt_s, color="#f0abfc", fontsize=13, fontweight="bold", va="center", fontproperties=fp)
+    sum_box.text(0.70, 0.28, f"65MA {ma_now_s[65]:.1f} / 260MA {ma_now_s[260]:.1f}", color="#94a3b8", fontsize=11.5, va="center", fontproperties=fp)
+
+    bias65_s = (now_p_s / ma_now_s[65] - 1) * 100 if ma_now_s[65] > 0 else 0.0
+    thesis_s = (
+        (f"位置：{stage_label_s}", stage_reason_s),
+        ("還缺：乖離與財報驗證", f"距 65MA {bias65_s:+.0f}%，留意回測"),
+        ("看點：風控與量能", f"參考支撐 {c_px_s:.0f} / 壓力 {b_px_s:.0f}"),
+    )
+    for i, ((th, tb), col) in enumerate(zip(thesis_s, ["#2dd4bf", "#f43f5e", "#facc15"])):
+        tbox = fig_s.add_axes([0.03 + i * 0.315, 0.042, 0.305, 0.122], facecolor="#0f172a")
+        tbox.set_xticks([]); tbox.set_yticks([])
+        for sp in tbox.spines.values():
+            sp.set_visible(False)
+        tbox.axvline(0.012, color=col, lw=4.5)
+        tbox.text(0.04, 0.70, th, color=col, fontsize=15, fontweight="bold", va="center", fontproperties=fp)
+        tbox.text(0.04, 0.30, tb, color="#cbd5e1", fontsize=12.8, va="center", fontproperties=fp)
+
+    png_main = _fig_to_png_bytes(fig_s, dpi=180)
+    st.pyplot(fig_s, use_container_width=True, clear_figure=True)
+    st.download_button(f"📥 下載 {code_s} 四階段看板 PNG", data=png_main, file_name=f"{code_s}_stage_board.png", mime="image/png", key=_k(f"{key_prefix}_dl_main_{code_s}"))
+
+    if show_zoom_val:
+        st.subheader(f"🔍 滿版放大 MA — {badge_s}（站上 {above_cnt_s}/8）")
+        ma_lines = []
+        for p in MA_PERIODS:
+            s_ma = ma_series_s[p].dropna()
+            if s_ma.empty:
+                ma_lines.append(f"**{p}MA**：--")
+                continue
+            cur_v = float(s_ma.iloc[-1])
+            prev_v = float(s_ma.iloc[-2]) if len(s_ma) >= 2 else cur_v
+            arrow = "⬆️" if cur_v > prev_v else ("⬇️" if cur_v < prev_v else "➡️")
+            mark = "✅" if now_p_s >= cur_v else "❌"
+            bias_pct = ((now_p_s / cur_v - 1) * 100) if cur_v > 0 else 0.0
+            ma_lines.append(f"**{p}MA**：{mark} `{cur_v:.2f}` {arrow} (`{bias_pct:+.1f}%`)")
+        st.markdown("  \n".join(ma_lines))
+
+        fig_zs, ax_zs = plt.subplots(figsize=(17.0, 6.6), facecolor=bg_s)
+        ax_zs.set_facecolor(bg_s)
+        x_idx_s = np.arange(len(close_s))
+        for p in plot_ma:
+            ax_zs.plot(x_idx_s, ma_series_s[p].values.astype(float), color=MA_COLORS[p], lw=(2.0 if p in (65, 260) else 1.35), alpha=0.92, label=f"{p}MA")
+        ax_zs.plot(x_idx_s, close_s.values.astype(float), color="#facc15", lw=2.5, zorder=5, label="股價")
+        ax_zs.scatter([len(close_s) - 1], [now_p_s], color="#facc15", edgecolor="white", s=95, zorder=6)
+        tick_pos_s = np.linspace(0, len(close_s) - 1, 6, dtype=int)
+        ax_zs.set_xticks(tick_pos_s)
+        ax_zs.set_xticklabels([close_s.index[i].strftime("%y/%m/%d") for i in tick_pos_s], color="#94a3b8", fontsize=11.5)
+        ax_zs.tick_params(axis="y", colors="#94a3b8", fontsize=11.5)
+        ax_zs.grid(True, alpha=0.18, color="#475569")
+        for sp in ["top", "right"]:
+            ax_zs.spines[sp].set_visible(False)
+        for sp in ["left", "bottom"]:
+            ax_zs.spines[sp].set_color("#334155")
+        leg_s = ax_zs.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=11.5, facecolor="#0f172a", edgecolor="#334155")
+        for txt in leg_s.get_texts():
+            txt.set_color("#e2e8f0")
+            if fp is not None:
+                txt.set_fontproperties(fp)
+
+        png_zoom = _fig_to_png_bytes(fig_zs, dpi=200)
+        st.pyplot(fig_zs, use_container_width=True, clear_figure=True, bbox_inches="tight")
+        st.download_button(f"📥 下載 {code_s} 滿版 MA PNG", data=png_zoom, file_name=f"{code_s}_ma_zoom.png", mime="image/png", key=_k(f"{key_prefix}_dl_zoom_{code_s}"))
+
+
+def render_stage_panel_full(df_part: pd.DataFrame, stage_tag: str, key_sfx: str):
+    if df_part.empty:
+        st.info(f"目前沒有符合 {stage_tag} 的股票。")
+        return
+    c_m, c_s = st.columns(2)
+    mkt_p = c_m.radio("市場", ["全部", "上市", "上櫃"], horizontal=True, key=_k(f"mkt_{key_sfx}"))
+    sub_opts = ["全部"] + sorted(df_part["細分"].dropna().unique().tolist())
+    sub_p = c_s.radio("細分", sub_opts, horizontal=True, key=_k(f"sub_{key_sfx}"))
+    view_p = df_part.copy()
+    if mkt_p != "全部":
+        view_p = view_p[view_p["市場"] == mkt_p]
+    if sub_p != "全部":
+        view_p = view_p[view_p["細分"] == sub_p]
+    st.caption(f"{stage_tag} 共 {len(df_part)} 檔（目前顯示 {len(view_p)} 檔）")
+    st.dataframe(view_p, use_container_width=True)
+    if not view_p.empty:
+        tv_list = [f"{'TPEX' if (str(r.get('來源', '')).strip() == '.TWO' or r.get('市場') == '上櫃') else 'TWSE'}:{str(r['代號']).strip()}" for _, r in view_p.iterrows()]
+        st.code(",".join(tv_list), language="text")
+        pick_opts = [f"{r['代號']} {r['名稱']}（{r['細分']}）" for _, r in view_p.iterrows()]
+        picked = st.selectbox(f"{stage_tag} 內嵌看圖", pick_opts, key=_k(f"pick_{key_sfx}"))
+        p_code = str(picked.split(" ")[0]).strip()
+        matched = view_p[view_p["代號"].astype(str).str.strip() == p_code]
+        p_row = matched.iloc[0] if not matched.empty else view_p.iloc[0]
+        p_sfx = str(p_row.get("來源", ".TW")).strip()
+        if p_sfx not in (".TW", ".TWO"):
+            p_sfx = ".TWO" if p_row["市場"] == "上櫃" else ".TW"
+        st.caption(f"表格判定：{p_row.get('階段', '')}｜{p_row.get('細分', '')}｜{p_row.get('子階段', '')}")
+        st.link_button("開 TradingView", f"https://tw.tradingview.com/chart/?symbol={'TPEX' if p_sfx == '.TWO' else 'TWSE'}%3A{p_code}")
+        o1, o2, o3 = st.columns(3)
+        ma_m = o1.selectbox("均線 (MA)", ["全部 8 條", "65 / 260", "不顯示"], index=0, key=_k(f"ma_{key_sfx}"))
+        show_f = o2.toggle("EPS/PE線", value=True, key=_k(f"fac_{key_sfx}"))
+        show_z = o3.toggle("滿版放大圖", value=True, key=_k(f"zm_{key_sfx}"))
+        render_stock_suite_full(p_code, p_sfx, ma_mode_val=ma_m, show_factors_val=show_f, show_zoom_val=show_z, key_prefix=key_sfx)
+    st.download_button(f"下載 {stage_tag} CSV", view_p.to_csv(index=False).encode("utf-8-sig"), file_name=f"{key_sfx}_full.csv", mime="text/csv", key=_k(f"dl_{key_sfx}"))
+
+
+st.divider()
+st.session_state.setdefault(_k("start_idx"), 0)
+st.header("🌐 Stage 1 / Stage 2 分批掃描器")
+s1_workers = st.slider("併發數", 1, 6, 3, key=_k("workers"))
+if st.button("清快取重抓", key=_k("reset_all")):
+    _reset_s1m_state(clear_cache=True)
+    st.rerun()
+s1_inc_etf = st.session_state.get(_k("inc_etf"), False)
+s1_pool, s1_pool_status = s1_load_pool(s1_inc_etf)
+s1_total_pool = len(s1_pool)
+st.caption(f"清單來源：{s1_pool_status}")
+s1_target_stage = st.radio("掃描目標階段", ["Stage 1", "Stage 2", "Stage 1 + 2"], index=0, horizontal=True, key=_k("stage"))
+stage_map = {"Stage 1": {1}, "Stage 2": {2}, "Stage 1 + 2": {1, 2}}
+s1_min_est_lots = st.radio("第一關：預估量硬門檻", [5000, 10000, 0], format_func=lambda x: "不限" if x == 0 else f"預估量 >= {x:,} 張", index=0, horizontal=True, key=_k("min_lots"))
+s1_use_bias65 = st.checkbox("勾選：65MA 乖離率", value=True, key=_k("use_bias65"))
+s1_use_turn = st.checkbox("勾選：即時週轉率", value=False, key=_k("use_turn"))
+s1_use_heat = st.checkbox("勾選：高熱度動能", value=False, key=_k("use_heat"))
+s1_use_flow = st.checkbox("勾選：即時資金流", value=False, key=_k("use_flow"))
+s1_use_vol = st.checkbox("勾選：量能爆量突破", value=False, key=_k("use_vol"))
+with st.expander("門檻設定", expanded=False):
+    s1_inc_etf = st.checkbox("包含 ETF", value=s1_inc_etf, key=_k("inc_etf"))
+    s1_bias_min, s1_bias_max = st.slider("65MA 乖離%", -30.0, 50.0, (-10.0, 30.0), disabled=not s1_use_bias65, key=_k("bias"))
+    s1_heat_min = st.number_input("高熱度單日漲幅%", 0.0, 50.0, 5.0, disabled=not s1_use_heat, key=_k("heat"))
+    s1_turn_min = st.number_input("週轉率門檻%", 0.0, 100.0, 3.0, disabled=not s1_use_turn, key=_k("turn"))
+    s1_flow_min = st.number_input("買盤力道門檻%", 0.0, 100.0, 55.0, disabled=not s1_use_flow, key=_k("flow"))
+    s1_vol_min = st.number_input("量比門檻", 0.1, 20.0, 1.5, disabled=not s1_use_vol, key=_k("vol"))
+    s1_vol_win = st.number_input("均量週期", 1, 60, 20, disabled=not s1_use_vol, key=_k("vol_win"))
+s1_batch_size = st.selectbox("每批掃描檔數", [500, 300, 800, s1_total_pool], index=0, key=_k("batch_size"))
+s1_max_start = max(0, s1_total_pool - 1)
+pending_start = st.session_state.pop(_k("start_idx_pending"), None)
+if pending_start is not None:
+    st.session_state[_k("start_idx")] = min(max(0, int(pending_start)), s1_max_start)
+elif int(st.session_state.get(_k("start_idx"), 0)) > s1_max_start:
+    st.session_state[_k("start_idx")] = 0
+s1_start_idx = st.number_input("從第幾檔開始（0 為頭）", min_value=0, max_value=s1_max_start, value=int(st.session_state.get(_k("start_idx"), 0)), key=_k("start_idx"), step=500)
+s1_items = list(s1_pool.items())
+s1_scan_pool = dict(s1_items[int(s1_start_idx) : int(s1_start_idx) + int(s1_batch_size)])
+s1_end_idx = int(s1_start_idx) + len(s1_scan_pool)
+st.caption(f"本批範圍：{int(s1_start_idx)} ～ {s1_end_idx} / 共 {s1_total_pool} 檔")
+s1_run_batch = st.button("掃描本批並合併", key=_k("run_batch"))
+s1_next_batch = st.button("跳下一批（+500）", key=_k("next_batch"))
+s1_clear_merged = st.button("清空已合併結果", key=_k("clear_merged"))
+if s1_next_batch:
+    nxt = int(s1_start_idx) + 500
+    st.session_state[_k("start_idx_pending")] = nxt if nxt < s1_total_pool else 0
+    st.rerun()
+if s1_clear_merged:
+    _reset_s1m_state(clear_cache=False)
+    st.rerun()
+if s1_run_batch:
+    s1_prog = st.progress(0.0, text="本批掃描中...")
+    df_b, st_b = s1_screen_batch(
+        s1_scan_pool, s1_workers,
+        {
+            "stages": stage_map[s1_target_stage], "min_est_lots": int(s1_min_est_lots),
+            "use_bias65": s1_use_bias65, "bias_min": s1_bias_min, "bias_max": s1_bias_max,
+            "use_heat": s1_use_heat, "heat_min": s1_heat_min,
+            "use_turn": s1_use_turn, "turn_min": s1_turn_min,
+            "use_flow": s1_use_flow, "flow_min": s1_flow_min,
+            "use_vol": s1_use_vol, "vol_min": s1_vol_min, "vol_win": int(s1_vol_win),
+        },
+        lambda d, t: s1_prog.progress(min(d / t, 1.0), text=f"本批進度：{d} / {t}"),
+    )
+    s1_prog.empty()
+    prev_b = st.session_state.get(_k("merged_df"))
+    merged_b = pd.concat([prev_b, df_b], ignore_index=True).drop_duplicates(subset=["代號"], keep="last") if isinstance(prev_b, pd.DataFrame) and not prev_b.empty else df_b
+    st.session_state[_k("merged_df")] = merged_b.sort_values(["階段", "65MA乖離%", "代號"]).reset_index(drop=True) if not merged_b.empty else merged_b
+    st.session_state[_k("stats")] = st_b
+    done_b = set(st.session_state.get(_k("done_batches"), []))
+    done_b.add(f"{int(s1_start_idx)}-{s1_end_idx}")
+    st.session_state[_k("done_batches")] = sorted(done_b)
+done_b = st.session_state.get(_k("done_batches"), [])
+if done_b:
+    st.caption("已完成批次：" + "、".join(done_b))
+st_b = st.session_state.get(_k("stats"))
+if st_b:
+    sm1, sm2, sm3, sm4 = st.columns(4)
+    sm1.metric("本批上市", st_b["上市總數"]); sm2.metric("本批上櫃", st_b["上櫃總數"])
+    sm3.metric("S1 上/櫃", f"{st_b['Stage1上市']} / {st_b['Stage1上櫃']}"); sm4.metric("S2 上/櫃", f"{st_b['Stage2上市']} / {st_b['Stage2上櫃']}")
+merged_b = st.session_state.get(_k("merged_df"))
+if isinstance(merged_b, pd.DataFrame) and not merged_b.empty:
+    df_s1 = merged_b[merged_b["階段"] == "Stage 1"].copy() if "階段" in merged_b.columns else merged_b.copy()
+    df_s2 = merged_b[merged_b["階段"] == "Stage 2"].copy() if "階段" in merged_b.columns else pd.DataFrame()
+    tab_s1, tab_s2 = st.tabs([f"Stage 1 初升段（{len(df_s1)}）", f"Stage 2 主升段（{len(df_s2)}）"])
+    with tab_s1:
+        render_stage_panel_full(df_s1, "Stage 1", "s1")
+    with tab_s2:
+        render_stage_panel_full(df_s2, "Stage 2", "s2")
