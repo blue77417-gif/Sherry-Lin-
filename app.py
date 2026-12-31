@@ -1,4 +1,3 @@
-好，我把整份 app.py 重新整理好、去掉多餘雜訊並把每行括號都對齊收尾，你這次直接整段複製貼上就好。
 import base64
 import io
 import logging
